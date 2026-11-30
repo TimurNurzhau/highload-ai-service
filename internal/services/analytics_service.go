@@ -1,0 +1,81 @@
+﻿package services
+
+import (
+	"context"
+	"log/slog"
+	"sync"
+
+	"github.com/TimurNurzhau/highload-ai-service/internal/models"
+)
+
+// AnalyticsService — конкурентная обёртка над TenantAnalytics.
+// Хендлеры шлют Metric в Ingest(), горутина складывает их в per-tenant окна.
+type AnalyticsService struct {
+	ingestCh chan models.Metric
+	mu       sync.RWMutex
+	tenants  map[string]*TenantAnalytics
+	log      *slog.Logger
+	cancel   context.CancelFunc
+	done     chan struct{}
+}
+
+func NewAnalyticsService(log *slog.Logger) *AnalyticsService {
+	_, cancel := context.WithCancel(context.Background())
+	s := &AnalyticsService{
+		ingestCh: make(chan models.Metric, 1000),
+		tenants:  make(map[string]*TenantAnalytics),
+		log:      log,
+		cancel:   cancel,
+		done:     make(chan struct{}),
+	}
+	go s.run()
+	return s
+}
+
+// Ingest неблокирующий: если канал переполнен — дропаем точку и логируем.
+func (s *AnalyticsService) Ingest(m models.Metric) bool {
+	select {
+	case s.ingestCh <- m:
+		return true
+	default:
+		s.log.Warn("analytics ingest channel full, dropping metric", "tenant", m.Tenant)
+		return false
+	}
+}
+
+// Analyze возвращает текущий снимок по тенанту.
+func (s *AnalyticsService) Analyze(tenant string) (models.AnalysisResult, bool) {
+	s.mu.RLock()
+	ta, ok := s.tenants[tenant]
+	s.mu.RUnlock()
+	if !ok {
+		return models.AnalysisResult{}, false
+	}
+	return ta.Snapshot(), true
+}
+
+// run — единственный потребитель канала.
+func (s *AnalyticsService) run() {
+	defer close(s.done)
+	for m := range s.ingestCh {
+		s.mu.RLock()
+		ta, ok := s.tenants[m.Tenant]
+		s.mu.RUnlock()
+		if !ok {
+			s.mu.Lock()
+			if ta, ok = s.tenants[m.Tenant]; !ok {
+				ta = NewTenantAnalytics(m.Tenant)
+				s.tenants[m.Tenant] = ta
+			}
+			s.mu.Unlock()
+		}
+		_ = ta.Add(m.RPS)
+	}
+}
+
+// Stop закрывает канал и ждёт завершения горутины.
+func (s *AnalyticsService) Stop() {
+	s.cancel()
+	close(s.ingestCh)
+	<-s.done
+}
