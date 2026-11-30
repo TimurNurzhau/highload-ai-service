@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"net/http"
 
-	"github.com/TimurNurzhau/highload-ai-service/internal/metrics"
 	"github.com/TimurNurzhau/highload-ai-service/internal/services"
 )
 
@@ -29,12 +28,6 @@ func (h *AnalyzeHandler) Analyze(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		h.writeJSON(w, http.StatusNotFound, map[string]string{"error": "tenant not found"})
 		return
-	}
-
-	// обновляем метрики для Grafana
-	metrics.CurrentRPS.WithLabelValues(tenant).Set(res.RollingAvg)
-	if res.IsAnomaly {
-		metrics.AnomaliesTotal.WithLabelValues(tenant).Inc()
 	}
 
 	h.writeJSON(w, http.StatusOK, res)

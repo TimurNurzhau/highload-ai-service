@@ -1,4 +1,4 @@
-﻿package services
+package services
 
 import (
 	"math"
@@ -48,6 +48,23 @@ func TestZScoreAnomaly(t *testing.T) {
 	}
 	if math.Abs(res.ZScore) <= ZScoreThreshold {
 		t.Fatalf("z-score = %v, want > %v", res.ZScore, ZScoreThreshold)
+	}
+}
+
+func TestSnapshotReturnsLatestAnomaly(t *testing.T) {
+	ta := NewTenantAnalytics("t1")
+	for i := 0; i < 30; i++ {
+		ta.Add(10.0)
+	}
+
+	added := ta.Add(100.0)
+	snapshot := ta.Snapshot()
+
+	if !snapshot.IsAnomaly {
+		t.Fatal("snapshot lost the latest anomaly")
+	}
+	if snapshot.ZScore != added.ZScore || snapshot.WindowSize != added.WindowSize {
+		t.Fatalf("snapshot = %+v, latest analysis = %+v", snapshot, added)
 	}
 }
 
@@ -107,4 +124,27 @@ func TestAnalyticsServiceChannel(t *testing.T) {
 	if !ok || res.WindowSize != 20 {
 		t.Fatalf("after ingest: ok=%v window=%d, want window=20", ok, res.WindowSize)
 	}
+}
+
+func TestAnalyticsServiceAnalyzeReturnsLatestAnomaly(t *testing.T) {
+	svc := NewAnalyticsService(newNopLogger(t))
+	defer svc.Stop()
+
+	for i := 0; i < 30; i++ {
+		svc.Ingest(mustMetric("t2", 10))
+	}
+	svc.Ingest(mustMetric("t2", 100))
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		res, ok := svc.Analyze("t2")
+		if ok && res.WindowSize == 31 {
+			if !res.IsAnomaly {
+				t.Fatalf("latest result should be an anomaly, got z-score %v", res.ZScore)
+			}
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("analytics service did not process all 31 metrics")
 }

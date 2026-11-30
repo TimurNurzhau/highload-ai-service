@@ -1,0 +1,50 @@
+# Kubernetes deployment
+
+The commands below use a single-node Minikube profile to leave memory for
+Docker Desktop and the monitoring stack. Build `go-service:1.0` from the
+project root before deploying.
+
+```powershell
+minikube start --profile highload-ai-service --driver=docker --nodes=1 --cpus=2 --memory=2800mb
+kubectl config use-context highload-ai-service
+minikube addons enable metrics-server
+minikube image load go-service:1.0
+
+helm repo add bitnami https://charts.bitnami.com/bitnami --force-update
+helm repo add prometheus-community https://prometheus-community.github.io/helm-charts --force-update
+helm repo update
+
+helm upgrade --install redis bitnami/redis `
+  --values deploy/helm/redis-values.yaml `
+  --wait --timeout 10m
+
+kubectl apply -f deploy/k8s/go-service.yaml -f deploy/k8s/hpa.yaml
+kubectl rollout status statefulset/redis-master --timeout=5m
+kubectl rollout status deployment/go-service --timeout=5m
+
+helm upgrade --install monitoring prometheus-community/kube-prometheus-stack `
+  --namespace monitoring --create-namespace `
+  --values deploy/helm/kube-prometheus-stack-values.yaml `
+  --wait --timeout 15m
+
+kubectl apply -f deploy/k8s/monitoring.yaml
+```
+
+Wait for `kubectl top pods` to return CPU and memory values before capturing the
+HPA screenshot. The HPA should show two replicas and CPU below its 70% target.
+
+For Locust, forward the service in a separate terminal:
+
+```powershell
+kubectl port-forward svc/go-service 18080:8080
+```
+
+Then run the load test and accuracy check:
+
+```powershell
+python -m venv .venv-loadtest
+.\.venv-loadtest\Scripts\python.exe -m pip install -r loadtest/requirements.txt
+.\.venv-loadtest\Scripts\locust.exe -f loadtest/locustfile.py --host http://127.0.0.1:18080 `
+  --users 100 --spawn-rate 20 --run-time 5m --headless
+.\scripts/validate.ps1 -BaseUrl http://127.0.0.1:18080
+```

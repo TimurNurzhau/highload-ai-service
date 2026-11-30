@@ -16,9 +16,17 @@ spec:
         - name: go-service
           image: go-service:1.0
           imagePullPolicy: Never
+          env:
+            - name: REDIS_ADDR
+              value: redis-master:6379
           ports:
             - name: http
               containerPort: 8080
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: http
+            periodSeconds: 5
           livenessProbe:
             httpGet:
               path: /healthz

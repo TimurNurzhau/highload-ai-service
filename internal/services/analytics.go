@@ -1,4 +1,4 @@
-﻿package services
+package services
 
 import (
 	"math"
@@ -21,6 +21,7 @@ type TenantAnalytics struct {
 	buf    [WindowSize]float64 // значения RPS (по ним считаем avg и z-score)
 	head   int                 // индекс следующей записи
 	count  int                 // сколько реально заполнено (0..WindowSize)
+	latest models.AnalysisResult
 }
 
 func NewTenantAnalytics(tenant string) *TenantAnalytics {
@@ -48,7 +49,7 @@ func (t *TenantAnalytics) Add(rps float64) models.AnalysisResult {
 		isAnomaly = math.Abs(z) > ZScoreThreshold
 	}
 
-	return models.AnalysisResult{
+	result := models.AnalysisResult{
 		Tenant:     t.tenant,
 		WindowSize: t.count,
 		RollingAvg: avg,
@@ -56,19 +57,21 @@ func (t *TenantAnalytics) Add(rps float64) models.AnalysisResult {
 		IsAnomaly:  isAnomaly,
 		UpdatedAt:  time.Now().UTC(),
 	}
+	t.latest = result
+	return result
 }
 
 // Snapshot возвращает текущее состояние окна без добавления.
 func (t *TenantAnalytics) Snapshot() models.AnalysisResult {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	avg, _ := t.statsLocked()
-	return models.AnalysisResult{
-		Tenant:     t.tenant,
-		WindowSize: t.count,
-		RollingAvg: avg,
-		UpdatedAt:  time.Now().UTC(),
+	if t.count == 0 {
+		return models.AnalysisResult{
+			Tenant:    t.tenant,
+			UpdatedAt: time.Now().UTC(),
+		}
 	}
+	return t.latest
 }
 
 // statsLocked считает avg и std по заполненной части буфера.

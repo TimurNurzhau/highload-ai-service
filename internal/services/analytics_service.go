@@ -1,10 +1,11 @@
-﻿package services
+package services
 
 import (
 	"context"
 	"log/slog"
 	"sync"
 
+	"github.com/TimurNurzhau/highload-ai-service/internal/metrics"
 	"github.com/TimurNurzhau/highload-ai-service/internal/models"
 )
 
@@ -69,7 +70,11 @@ func (s *AnalyticsService) run() {
 			}
 			s.mu.Unlock()
 		}
-		_ = ta.Add(m.RPS)
+		result := ta.Add(m.RPS)
+		metrics.CurrentRPS.WithLabelValues(m.Tenant).Set(result.RollingAvg)
+		if result.IsAnomaly {
+			metrics.AnomaliesTotal.WithLabelValues(m.Tenant).Inc()
+		}
 	}
 }
 
