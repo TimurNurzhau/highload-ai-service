@@ -22,8 +22,10 @@ services:
       HTTP_ADDR: ":8080"
       REDIS_ADDR: "redis:6379"
       REDIS_PASSWORD: ""
+      PPROF_ADDR: ":6060"
     ports:
       - "8080:8080"
+      - "127.0.0.1:6060:6060"
     restart: unless-stopped
 
   prometheus:

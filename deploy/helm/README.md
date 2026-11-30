@@ -48,3 +48,12 @@ python -m venv .venv-loadtest
   --users 100 --spawn-rate 20 --run-time 5m --headless
 .\scripts/validate.ps1 -BaseUrl http://127.0.0.1:18080
 ```
+
+While Locust is running, collect a local CPU profile from the Compose service:
+
+```powershell
+.\scripts\profile.ps1 -Seconds 30
+```
+
+The pprof listener is enabled only when `PPROF_ADDR` is set. Compose binds its
+host port to `127.0.0.1`; do not expose port 6060 publicly.

@@ -1,10 +1,11 @@
-﻿package main
+package main
 
 import (
 	"context"
 	"errors"
 	"log/slog"
 	"net/http"
+	_ "net/http/pprof"
 	"os"
 	"os/signal"
 	"syscall"
@@ -73,6 +74,21 @@ func main() {
 		}
 	}()
 
+	var pprofServer *http.Server
+	if pprofAddr := os.Getenv("PPROF_ADDR"); pprofAddr != "" {
+		pprofServer = &http.Server{
+			Addr:              pprofAddr,
+			Handler:           http.DefaultServeMux,
+			ReadHeaderTimeout: 5 * time.Second,
+		}
+		go func() {
+			log.Info("pprof listening", "addr", pprofAddr)
+			if err := pprofServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				log.Error("pprof listen failed", "err", err)
+			}
+		}()
+	}
+
 	stop := make(chan os.Signal, 1)
 	signal.Notify(stop, syscall.SIGINT, syscall.SIGTERM)
 	<-stop
@@ -82,6 +98,11 @@ func main() {
 	defer cancel()
 	if err := srv.Shutdown(ctx); err != nil {
 		log.Error("graceful shutdown failed", "err", err)
+	}
+	if pprofServer != nil {
+		if err := pprofServer.Shutdown(ctx); err != nil {
+			log.Error("pprof shutdown failed", "err", err)
+		}
 	}
 	log.Info("server stopped")
 }
