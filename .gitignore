@@ -1,0 +1,4 @@
+*.exe
+vendor/
+.env
+docs/screenshots/*.png
