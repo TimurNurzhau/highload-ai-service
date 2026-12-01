@@ -88,17 +88,32 @@ for ($i = 1; $i -le $sampleCount; $i++) {
     }
 }
 
-$accuracy = 100.0 * (1.0 - ($sumRelativeError / $sampleCount))
+$rollingAverageMape = 100.0 * ($sumRelativeError / $sampleCount)
+$rollingAverageScore = 100.0 - $rollingAverageMape
+$classificationAccuracy = 100.0 * ($truePositive + $trueNegative) / $sampleCount
 $falsePositiveRate = 100.0 * $falsePositive / $normalSamples
 $recall = 100.0 * $truePositive / $anomalyIndexes.Count
+$precision = 0.0
+if (($truePositive + $falsePositive) -gt 0) {
+    $precision = 100.0 * $truePositive / ($truePositive + $falsePositive)
+}
 
-Write-Output ("Accuracy: {0:N1}%" -f $accuracy)
+Write-Output ("Rolling Average MAPE: {0:N1}%" -f $rollingAverageMape)
+Write-Output ("Rolling Average Score (100% - MAPE): {0:N1}%" -f $rollingAverageScore)
+Write-Output ("Anomaly Classification Accuracy: {0:N1}%" -f $classificationAccuracy)
 Write-Output ("False Positive Rate: {0:N1}%" -f $falsePositiveRate)
 Write-Output ("Anomaly Recall: {0:N1}%" -f $recall)
+Write-Output ("Anomaly Precision: {0:N1}%" -f $precision)
 
-if ($accuracy -le 70.0) {
-    throw "Accuracy must be greater than 70%."
+if ($rollingAverageScore -le 70.0) {
+    throw "Rolling average score must be greater than 70%."
+}
+if ($classificationAccuracy -le 70.0) {
+    throw "Anomaly classification accuracy must be greater than 70%."
 }
 if ($falsePositiveRate -ge 10.0) {
     throw "False Positive Rate must be below 10%."
+}
+if ($recall -lt 100.0) {
+    throw "Anomaly Recall must be 100% on the validation dataset."
 }

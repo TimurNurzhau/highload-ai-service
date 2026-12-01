@@ -3,6 +3,8 @@ from random import randint
 
 from locust import HttpUser, constant_pacing, task
 
+INGRESS_HOST = "highload.local"
+
 
 class MetricsUser(HttpUser):
     wait_time = constant_pacing(0.1)
@@ -24,6 +26,7 @@ class MetricsUser(HttpUser):
         with self.client.post(
             "/ingest",
             json=payload,
+            headers={"Host": INGRESS_HOST},
             name="POST /ingest",
             catch_response=True,
         ) as response:

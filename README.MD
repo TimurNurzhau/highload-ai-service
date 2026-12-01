@@ -112,6 +112,9 @@ GET /metrics
 go test -race ./...
 ```
 
+Redis round-trip integration test запускается, когда задан `REDIS_TEST_ADDR`;
+без этой переменной он пропускается.
+
 Запустить бенчмарки скользящего окна:
 
 ```powershell
@@ -130,13 +133,14 @@ docker compose config --quiet
 .\scripts\validate.ps1 -BaseUrl http://localhost:8080
 ```
 
-Скрипт отправляет контрольные метрики и выводит точность скользящего среднего, долю ложноположительных результатов и полноту обнаружения аномалий.
+Скрипт отправляет контрольные метрики и отдельно выводит MAPE/score скользящего среднего и метрики классификации аномалий: accuracy, false-positive rate, recall и precision.
 
 ## GitHub Actions
 
 Workflow `.github/workflows/ci.yml` запускается при push и pull request в `main`.
 Он проверяет Go-тесты с race detector, `go vet`, сборку Go-пакетов, синтаксис
-PowerShell-скриптов, конфигурацию Docker Compose и сборку Docker-образа.
+PowerShell-скриптов и Locust-сценария, Redis round-trip, конфигурацию Docker
+Compose и сборку Docker-образа с проверкой лимита 300 MiB.
 Развёртывание Minikube и нагрузочный тест требуют отдельного локального окружения
 и в CI не запускаются.
 
@@ -147,7 +151,7 @@ PowerShell-скриптов, конфигурацию Docker Compose и сбор
 ### Go и локальный запуск
 
 - `go test -race ./...` завершился успешно.
-- На контрольном синтетическом наборе скрипт `scripts/validate.ps1` показал Accuracy 100%, False Positive Rate 0% и Anomaly Recall 100%.
+- На контрольном синтетическом наборе `scripts/validate.ps1` показывал 100% rolling-average score, 100% anomaly classification accuracy, 0% false-positive rate и 100% recall. Эти значения относятся только к синтетическому набору.
 - В локальном Compose были проверены `/healthz`, `/readyz`, отправка метрик в `/ingest` и получение результата через `/analyze`.
 - В локальном Compose страница pprof отвечала HTTP 200. Это подтверждает доступность endpoint, но не подтверждает наличие содержательного CPU-профиля под нагрузкой.
 - Locust smoke-test выполнил 6 запросов без ошибок. Это короткая проверка доступности, а не подтверждение целевого RPS или задержки.

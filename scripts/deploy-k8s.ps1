@@ -263,6 +263,32 @@ function Start-PortForwardWindow($title, $command, [int]$localPort) {
     Wait-ForTcpPort $localPort 60
 }
 
+function Wait-ForServiceEndpoints {
+    param(
+        [string]$Namespace,
+        [string]$Service,
+        [int]$TimeoutSeconds = 120
+    )
+
+    $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
+    while ((Get-Date) -lt $deadline) {
+        $endpoints = kubectl get endpoints $Service -n $Namespace -o json --request-timeout=10s | ConvertFrom-Json
+        Assert-NativeCommandSuccess "Получение endpoints сервиса $Namespace/$Service"
+
+        $readyEndpointCount = 0
+        foreach ($subset in $endpoints.subsets) {
+            $readyEndpointCount += @($subset.addresses).Count
+        }
+        if ($readyEndpointCount -gt 0) {
+            Write-Host "Service $($Namespace)/$($Service): ready endpoints=$readyEndpointCount"
+            return
+        }
+        Start-Sleep -Seconds 5
+    }
+
+    throw "У сервиса $Namespace/$Service нет Ready endpoints за $TimeoutSeconds секунд."
+}
+
 function Wait-ForHttpEndpoint($url, [int]$timeoutSeconds = 60, $hostHeader = "") {
     $deadline = (Get-Date).AddSeconds($timeoutSeconds)
     $lastError = "нет HTTP-ответа"
@@ -378,12 +404,8 @@ Assert-NativeCommandSuccess "Ожидание ingress-controller"
 
 # ---------------------------------------------------------------
 Step "4/9" "Сборка и загрузка образа go-service:1.0"
-if (-not (docker images -q go-service:1.0)) {
-    docker build -t go-service:1.0 .
-    Assert-NativeCommandSuccess "Сборка Docker-образа go-service:1.0"
-} else {
-    Write-Host "Образ go-service:1.0 уже собран"
-}
+docker build -t go-service:1.0 .
+Assert-NativeCommandSuccess "Сборка Docker-образа go-service:1.0"
 minikube image load go-service:1.0 -p $MINIKUBE_PROFILE
 Assert-NativeCommandSuccess "Загрузка образа go-service:1.0 в Minikube"
 
@@ -424,6 +446,8 @@ Assert-NativeCommandSuccess "Установка Helm-релиза redis"
 Step "7/9" "Применение манифестов приложения (Deployment, HPA, Ingress)"
 kubectl apply -f deploy/k8s/go-service.yaml -f deploy/k8s/hpa.yaml -f deploy/k8s/ingress.yaml
 Assert-NativeCommandSuccess "Применение манифестов приложения"
+kubectl rollout restart deployment/go-service
+Assert-NativeCommandSuccess "Перезапуск приложения с обновлённым образом"
 kubectl rollout status deployment/go-service --timeout=5m
 Assert-NativeCommandSuccess "Ожидание rollout приложения"
 
@@ -457,6 +481,16 @@ Assert-NativeCommandSuccess "Ожидание готовности Grafana"
 
 # ---------------------------------------------------------------
 Step "9/9" "Открытие окон и проверка сервисов"
+try {
+    Wait-ForServiceEndpoints "default" "go-service"
+    Wait-ForServiceEndpoints "ingress-nginx" "ingress-nginx-controller"
+    Wait-ForServiceEndpoints "monitoring" "monitoring-kube-prometheus-prometheus"
+    Wait-ForServiceEndpoints "monitoring" "monitoring-grafana"
+} catch {
+    Show-ClusterDiagnostics
+    throw
+}
+
 $tunnelProcesses = Get-CimInstance Win32_Process -Filter "Name = 'minikube.exe'" |
     Where-Object { $_.CommandLine -match '(^|\s)tunnel(\s|$)' -and $_.CommandLine -match [regex]::Escape($MINIKUBE_PROFILE) }
 if ($tunnelProcesses) {
@@ -599,8 +633,28 @@ if ($RunLoadTest) {
         throw "Locust не найден: $locustPath. Создай окружение по README или запусти без -RunLoadTest."
     }
     $quotedLocustPath = "'" + $locustPath.Replace("'", "''") + "'"
-    $locustCommand = "& $quotedLocustPath -f 'loadtest\locustfile.py' --host http://127.0.0.1:18080 --users 200 --spawn-rate 40 --run-time 5m --headless"
+    $locustReportBase = Join-Path $script:LogDirectory "locust-$($script:RunTimestamp)"
+    $locustHtmlReport = "$locustReportBase.html"
+    $quotedLocustReportBase = "'" + $locustReportBase.Replace("'", "''") + "'"
+    $quotedLocustHtmlReport = "'" + $locustHtmlReport.Replace("'", "''") + "'"
+    $locustCommand = "& $quotedLocustPath -f 'loadtest\locustfile.py' --host http://127.0.0.1:18081 --users 200 --spawn-rate 40 --run-time 5m --headless --csv $quotedLocustReportBase --csv-full-history --html $quotedLocustHtmlReport"
     Open-TerminalWindow "Locust 5-minute load test" $locustCommand
+    Write-Host "Locust HTML and CSV reports will be saved under logs/locust-$($script:RunTimestamp).*"
+
+    Write-Host "Собираю состояние HPA и метрики Pod'ов во время пятиминутного теста..."
+    for ($sample = 1; $sample -le 21; $sample++) {
+        Write-Host ""
+        Write-Host "Снимок нагрузки $sample/21 — $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')"
+        Invoke-KubectlDiagnostic -Title "HPA go-service" -Arguments @(
+            "get", "hpa", "go-service", "-o", "wide", "--request-timeout=10s"
+        )
+        Invoke-KubectlDiagnostic -Title "go-service Pod metrics" -Arguments @(
+            "top", "pods", "-n", "default", "-l", "app=go-service", "--request-timeout=10s"
+        )
+        if ($sample -lt 21) {
+            Start-Sleep -Seconds 15
+        }
+    }
 }
 
 Write-Host ""

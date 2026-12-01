@@ -1,7 +1,6 @@
 package services
 
 import (
-	"context"
 	"log/slog"
 	"sync"
 
@@ -16,17 +15,17 @@ type AnalyticsService struct {
 	mu       sync.RWMutex
 	tenants  map[string]*TenantAnalytics
 	log      *slog.Logger
-	cancel   context.CancelFunc
+	ingestMu sync.RWMutex
+	closed   bool
+	stopOnce sync.Once
 	done     chan struct{}
 }
 
 func NewAnalyticsService(log *slog.Logger) *AnalyticsService {
-	_, cancel := context.WithCancel(context.Background())
 	s := &AnalyticsService{
 		ingestCh: make(chan models.Metric, 1000),
 		tenants:  make(map[string]*TenantAnalytics),
 		log:      log,
-		cancel:   cancel,
 		done:     make(chan struct{}),
 	}
 	go s.run()
@@ -35,6 +34,12 @@ func NewAnalyticsService(log *slog.Logger) *AnalyticsService {
 
 // Ingest неблокирующий: если канал переполнен — дропаем точку и логируем.
 func (s *AnalyticsService) Ingest(m models.Metric) bool {
+	s.ingestMu.RLock()
+	defer s.ingestMu.RUnlock()
+	if s.closed {
+		return false
+	}
+
 	select {
 	case s.ingestCh <- m:
 		return true
@@ -80,7 +85,11 @@ func (s *AnalyticsService) run() {
 
 // Stop закрывает канал и ждёт завершения горутины.
 func (s *AnalyticsService) Stop() {
-	s.cancel()
-	close(s.ingestCh)
-	<-s.done
+	s.stopOnce.Do(func() {
+		s.ingestMu.Lock()
+		s.closed = true
+		close(s.ingestCh)
+		s.ingestMu.Unlock()
+		<-s.done
+	})
 }

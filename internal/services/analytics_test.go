@@ -36,6 +36,21 @@ func TestWindowCapsAt50(t *testing.T) {
 	}
 }
 
+func TestRollingAverageUsesLatestWindowAfterWrap(t *testing.T) {
+	ta := NewTenantAnalytics("t1")
+	for i := 1; i <= 60; i++ {
+		ta.Add(float64(i))
+	}
+
+	res := ta.Snapshot()
+	if res.WindowSize != WindowSize {
+		t.Fatalf("window size = %d, want %d", res.WindowSize, WindowSize)
+	}
+	if math.Abs(res.RollingAvg-35.5) > 1e-9 {
+		t.Fatalf("rolling avg = %v, want 35.5", res.RollingAvg)
+	}
+}
+
 // TestZScoreAnomaly: константный профиль, затем резкий выброс -> аномалия.
 func TestZScoreAnomaly(t *testing.T) {
 	ta := NewTenantAnalytics("t1")
@@ -147,4 +162,30 @@ func TestAnalyticsServiceAnalyzeReturnsLatestAnomaly(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 	t.Fatal("analytics service did not process all 31 metrics")
+}
+
+func TestAnalyticsServiceStopIsSafeWithConcurrentIngest(t *testing.T) {
+	svc := NewAnalyticsService(newNopLogger(t))
+
+	start := make(chan struct{})
+	var producers sync.WaitGroup
+	for i := 0; i < 16; i++ {
+		producers.Add(1)
+		go func() {
+			defer producers.Done()
+			<-start
+			for j := 0; j < 1000; j++ {
+				svc.Ingest(models.Metric{Tenant: "stop-test", RPS: float64(j)})
+			}
+		}()
+	}
+
+	close(start)
+	svc.Stop()
+	producers.Wait()
+	svc.Stop()
+
+	if svc.Ingest(models.Metric{Tenant: "stop-test", RPS: 1}) {
+		t.Fatal("Ingest accepted a metric after Stop")
+	}
 }

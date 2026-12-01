@@ -14,8 +14,20 @@ permissions:
 
 jobs:
   checks:
-    name: Go, PowerShell, and Docker checks
+    name: Go, PowerShell, Locust, and Docker checks
     runs-on: ubuntu-latest
+    env:
+      REDIS_TEST_ADDR: 127.0.0.1:6379
+    services:
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
     steps:
       - name: Check out repository
         uses: actions/checkout@v7
@@ -54,8 +66,19 @@ jobs:
             }
           }
 
+      - name: Compile Locust scenario
+        run: python3 -m py_compile loadtest/locustfile.py
+
       - name: Validate Docker Compose configuration
         run: docker compose config --quiet
 
-      - name: Build service image
+      - name: Build service image and check size
         run: docker build --pull -t highload-ai-service:ci .
+      - name: Enforce image size limit
+        run: |
+          image_size_bytes="$(docker image inspect highload-ai-service:ci --format '{{.Size}}')"
+          echo "Docker image size: ${image_size_bytes} bytes"
+          if [ "$image_size_bytes" -ge $((300 * 1024 * 1024)) ]; then
+            echo "::error::Docker image exceeds 300 MiB"
+            exit 1
+          fi

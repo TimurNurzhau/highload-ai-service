@@ -16,6 +16,13 @@ allows up to 60 seconds for each local port to become available. Each run
 writes a full transcript and separate port-forward window logs under `logs/`;
 the directory is ignored by Git. An Ingress or Grafana/Prometheus health-check
 failure also records cluster, controller, Metrics API, and Docker diagnostics.
+Before opening port-forwards, the script waits for Ready endpoints on the API,
+Ingress controller, Prometheus, and Grafana Services.
+Each run rebuilds the service image, loads it into Minikube, and restarts the
+Deployment so the cluster does not keep running an older image with the same tag.
+With `-RunLoadTest`, the script also saves the five-minute Locust HTML and CSV
+reports under `logs/` (ignored by Git), sends traffic through Ingress, and logs
+HPA/Pod resource snapshots every 15 seconds during the test.
 
 The commands below use a single-node Minikube profile to leave memory for
 Docker Desktop and the monitoring stack. Build `go-service:1.0` from the
@@ -56,7 +63,7 @@ For Locust, forward the service in a separate terminal:
 kubectl port-forward svc/go-service 18080:8080
 ```
 
-Then run the load test and accuracy check:
+Then run the load test and analytics validation:
 
 ```powershell
 python -m venv .venv-loadtest
