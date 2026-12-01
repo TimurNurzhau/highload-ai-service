@@ -1,10 +1,39 @@
 [CmdletBinding()]
 param(
-    [string]$BaseUrl = "http://localhost:8080"
+    [string]$BaseUrl = "http://localhost:8080",
+    [switch]$NoTranscript
 )
 
 $ErrorActionPreference = "Stop"
 $base = $BaseUrl.TrimEnd("/")
+$logDirectory = Join-Path (Split-Path -Parent $PSScriptRoot) "logs"
+New-Item -ItemType Directory -Path $logDirectory -Force | Out-Null
+$script:TranscriptPath = Join-Path $logDirectory "validate-$(Get-Date -Format 'yyyyMMdd-HHmmss').log"
+$script:TranscriptStarted = $false
+if (-not $NoTranscript) {
+    Start-Transcript -Path $script:TranscriptPath -Force | Out-Null
+    $script:TranscriptStarted = $true
+    Write-Host "Validation log: $script:TranscriptPath"
+}
+trap {
+    if ($script:TranscriptStarted) {
+        Write-Host "Validation failed: $($_.Exception.Message)" -ForegroundColor Red
+        Stop-Transcript | Out-Null
+        $script:TranscriptStarted = $false
+    }
+    throw
+}
+
+$health = Invoke-RestMethod -Uri "$base/healthz" -TimeoutSec 5
+if ($health.status -ne "ok") {
+    throw "Health check failed: expected status 'ok', got '$($health.status)'."
+}
+$readiness = Invoke-RestMethod -Uri "$base/readyz" -TimeoutSec 5
+if ($readiness.status -ne "ready") {
+    throw "Readiness check failed: expected status 'ready', got '$($readiness.status)'."
+}
+Write-Host "Health and readiness checks passed."
+
 $tenant = "validation-" + [Guid]::NewGuid().ToString("N")
 $anomalyIndexes = @(40, 60, 80, 100)
 $window = New-Object 'System.Collections.Generic.Queue[double]'
@@ -117,3 +146,5 @@ if ($falsePositiveRate -ge 10.0) {
 if ($recall -lt 100.0) {
     throw "Anomaly Recall must be 100% on the validation dataset."
 }
+Stop-Transcript | Out-Null
+$script:TranscriptStarted = $false
