@@ -1,11 +1,18 @@
 # Kubernetes deployment
 
+The automated deployment script (`.\scripts\deploy-k8s.ps1`) waits for the
+application and monitoring rollouts, opens separate PowerShell windows for the
+Minikube tunnel and port-forwards, and checks API health/readiness, analytics,
+Ingress routing, Grafana, Prometheus scraping, and HPA metrics. The optional
+`-RunLoadTest` switch starts the five-minute Locust test in its own window.
+The load test is opt-in because it consumes cluster resources.
+
 The commands below use a single-node Minikube profile to leave memory for
 Docker Desktop and the monitoring stack. Build `go-service:1.0` from the
 project root before deploying.
 
 ```powershell
-minikube start --profile highload-ai-service --driver=docker --nodes=1 --cpus=2 --memory=2800mb
+minikube start --profile highload-ai-service --driver=docker --cpus=2 --memory=2800mb
 kubectl config use-context highload-ai-service
 minikube addons enable metrics-server
 minikube image load go-service:1.0
