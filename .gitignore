@@ -5,3 +5,4 @@ docs/screenshots/*.png
 .venv-loadtest/
 __pycache__/
 *.py[cod]
+logs/

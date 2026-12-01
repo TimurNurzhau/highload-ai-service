@@ -12,7 +12,25 @@ param(
 $ErrorActionPreference = "Stop"
 $MINIKUBE_PROFILE = "highload-ai-service"
 $ROOT = Split-Path -Parent $PSScriptRoot
+$script:MetricsApiDiagnosticsShown = $false
 Set-Location $ROOT
+
+$script:RunTimestamp = Get-Date -Format "yyyyMMdd-HHmmss"
+$script:LogDirectory = Join-Path $ROOT "logs"
+New-Item -ItemType Directory -Path $script:LogDirectory -Force | Out-Null
+$script:TranscriptPath = Join-Path $script:LogDirectory "deploy-k8s-$($script:RunTimestamp).log"
+$script:TranscriptStarted = $false
+trap {
+    if ($script:TranscriptStarted) {
+        Write-Host "Скрипт завершился с ошибкой: $($_.Exception.Message)" -ForegroundColor Red
+        Stop-Transcript | Out-Null
+        $script:TranscriptStarted = $false
+    }
+    throw
+}
+Start-Transcript -Path $script:TranscriptPath -Force | Out-Null
+$script:TranscriptStarted = $true
+Write-Host "Лог запуска: $script:TranscriptPath"
 
 function Step($n, $msg) {
     Write-Host ""
@@ -25,12 +43,191 @@ function Assert-NativeCommandSuccess($operation) {
     }
 }
 
+function Invoke-KubectlDiagnostic {
+    param(
+        [string]$Title,
+        [string[]]$Arguments
+    )
+
+    Write-Host ""
+    Write-Host "--- $Title ---"
+    try {
+        $output = & kubectl @Arguments 2>&1
+        $exitCode = $LASTEXITCODE
+        if ($output) {
+            $output | ForEach-Object { Write-Host $_ }
+        }
+        if ($exitCode -ne 0) {
+            Write-Warning "$Title завершилась с кодом $exitCode."
+        }
+    } catch {
+        Write-Warning "$Title завершилась с ошибкой: $($_.Exception.Message)"
+    }
+}
+
+function Invoke-DockerDiagnostic {
+    param(
+        [string]$Title,
+        [string[]]$Arguments
+    )
+
+    Write-Host ""
+    Write-Host "--- $Title ---"
+    try {
+        $output = & docker @Arguments 2>&1
+        $exitCode = $LASTEXITCODE
+        if ($output) {
+            $output | ForEach-Object { Write-Host $_ }
+        }
+        if ($exitCode -ne 0) {
+            Write-Warning "$Title завершилась с кодом $exitCode."
+        }
+    } catch {
+        Write-Warning "$Title завершилась с ошибкой: $($_.Exception.Message)"
+    }
+}
+
+function Show-MetricsApiDiagnostics {
+    param([switch]$Force)
+
+    if ($script:MetricsApiDiagnosticsShown -and -not $Force) {
+        return
+    }
+    $script:MetricsApiDiagnosticsShown = $true
+
+    Step "Диагностика Metrics API" "Проверка APIService, metrics-server и его endpoint"
+    Invoke-KubectlDiagnostic -Title "APIService status" -Arguments @(
+        "get", "apiservice", "v1beta1.metrics.k8s.io", "--request-timeout=10s"
+    )
+    Invoke-KubectlDiagnostic -Title "APIService details" -Arguments @(
+        "describe", "apiservice", "v1beta1.metrics.k8s.io", "--request-timeout=10s"
+    )
+    Invoke-KubectlDiagnostic -Title "metrics-server Pods" -Arguments @(
+        "get", "pods", "-n", "kube-system", "-l", "k8s-app=metrics-server", "-o", "wide", "--request-timeout=10s"
+    )
+    Invoke-KubectlDiagnostic -Title "metrics-server Service" -Arguments @(
+        "get", "svc", "metrics-server", "-n", "kube-system", "-o", "wide", "--request-timeout=10s"
+    )
+    Invoke-KubectlDiagnostic -Title "metrics-server Endpoints" -Arguments @(
+        "get", "endpoints", "metrics-server", "-n", "kube-system", "-o", "wide", "--request-timeout=10s"
+    )
+    Invoke-KubectlDiagnostic -Title "metrics-server logs" -Arguments @(
+        "logs", "deployment/metrics-server", "-n", "kube-system", "--tail=80", "--request-timeout=10s"
+    )
+    Invoke-KubectlDiagnostic -Title "metrics-server previous logs" -Arguments @(
+        "logs", "deployment/metrics-server", "-n", "kube-system", "--previous", "--tail=80", "--request-timeout=10s"
+    )
+    Invoke-KubectlDiagnostic -Title "kube-system events" -Arguments @(
+        "get", "events", "-n", "kube-system", "--sort-by=.lastTimestamp", "--request-timeout=10s"
+    )
+    Invoke-KubectlDiagnostic -Title "Metrics API nodes response" -Arguments @(
+        "get", "--raw=/apis/metrics.k8s.io/v1beta1/nodes", "--request-timeout=10s"
+    )
+}
+
+function Show-ClusterDiagnostics {
+    Step "Диагностика кластера" "Состояние узла, Metrics API, Ingress, Grafana и ресурсы Docker"
+    Invoke-KubectlDiagnostic -Title "Nodes" -Arguments @(
+        "get", "nodes", "-o", "wide", "--request-timeout=10s"
+    )
+    Invoke-KubectlDiagnostic -Title "Node conditions and events" -Arguments @(
+        "describe", "node", $MINIKUBE_PROFILE, "--request-timeout=10s"
+    )
+    Invoke-KubectlDiagnostic -Title "Ingress controller Pods" -Arguments @(
+        "get", "pods", "-n", "ingress-nginx", "-o", "wide", "--request-timeout=10s"
+    )
+    Invoke-KubectlDiagnostic -Title "Ingress controller Service and endpoints" -Arguments @(
+        "get", "svc,endpoints", "ingress-nginx-controller", "-n", "ingress-nginx", "-o", "wide", "--request-timeout=10s"
+    )
+    Invoke-KubectlDiagnostic -Title "Ingress namespace events" -Arguments @(
+        "get", "events", "-n", "ingress-nginx", "--sort-by=.lastTimestamp", "--request-timeout=10s"
+    )
+    Invoke-KubectlDiagnostic -Title "Ingress controller current logs" -Arguments @(
+        "logs", "deployment/ingress-nginx-controller", "-n", "ingress-nginx", "--all-containers=true", "--tail=80", "--request-timeout=10s"
+    )
+    Invoke-KubectlDiagnostic -Title "Ingress controller previous logs" -Arguments @(
+        "logs", "deployment/ingress-nginx-controller", "-n", "ingress-nginx", "--all-containers=true", "--previous", "--tail=80", "--request-timeout=10s"
+    )
+    Invoke-KubectlDiagnostic -Title "Grafana Pods" -Arguments @(
+        "get", "pods", "-n", "monitoring", "-l", "app.kubernetes.io/name=grafana", "-o", "wide", "--request-timeout=10s"
+    )
+    Invoke-KubectlDiagnostic -Title "Grafana Service and endpoints" -Arguments @(
+        "get", "svc,endpoints", "monitoring-grafana", "-n", "monitoring", "-o", "wide", "--request-timeout=10s"
+    )
+    Invoke-KubectlDiagnostic -Title "Grafana current logs" -Arguments @(
+        "logs", "deployment/monitoring-grafana", "-n", "monitoring", "--all-containers=true", "--tail=80", "--request-timeout=10s"
+    )
+    Invoke-KubectlDiagnostic -Title "Grafana previous logs" -Arguments @(
+        "logs", "deployment/monitoring-grafana", "-n", "monitoring", "--all-containers=true", "--previous", "--tail=80", "--request-timeout=10s"
+    )
+    Invoke-KubectlDiagnostic -Title "Metrics API node metrics" -Arguments @(
+        "top", "nodes", "--request-timeout=10s"
+    )
+    Show-MetricsApiDiagnostics -Force
+    Invoke-DockerDiagnostic -Title "Minikube Docker resource usage" -Arguments @(
+        "stats", "--no-stream", $MINIKUBE_PROFILE
+    )
+}
+
+function Get-MetricsServerRestartSnapshot {
+    $pods = kubectl get pods -n kube-system -l k8s-app=metrics-server -o json | ConvertFrom-Json
+    Assert-NativeCommandSuccess "Получение состояния перезапусков metrics-server"
+
+    $snapshot = @{}
+    foreach ($pod in $pods.items) {
+        $restartCount = 0
+        foreach ($containerStatus in @($pod.status.containerStatuses)) {
+            $restartCount += [int]$containerStatus.restartCount
+        }
+        $snapshot[$pod.metadata.uid] = [PSCustomObject]@{
+            Name = $pod.metadata.name
+            RestartCount = $restartCount
+        }
+    }
+
+    if ($snapshot.Count -eq 0) {
+        throw "Не найдено Pod'ов metrics-server для проверки restart count."
+    }
+    return ,$snapshot
+}
+
+function Invoke-KubectlWithRetry {
+    param(
+        [string]$Operation,
+        [string[]]$Arguments,
+        [int]$Attempts = 3
+    )
+
+    $lastError = ""
+    for ($attempt = 1; $attempt -le $Attempts; $attempt++) {
+        try {
+            & kubectl @Arguments
+            if ($LASTEXITCODE -eq 0) {
+                return
+            }
+            $lastError = "kubectl завершился с кодом $LASTEXITCODE"
+        } catch {
+            $lastError = $_.Exception.Message
+        }
+
+        if ($attempt -lt $Attempts) {
+            Write-Warning "${Operation}: попытка $attempt/$Attempts не удалась: $lastError. Повтор через 5 секунд."
+            Start-Sleep -Seconds 5
+        }
+    }
+
+    throw "$Operation не выполнена после $Attempts попыток: $lastError"
+}
+
 function Open-TerminalWindow($title, $command) {
     $escapedRoot = $ROOT.Replace("'", "''")
     $escapedTitle = $title.Replace("'", "''")
-    $windowCommand = "Set-Location -LiteralPath '$escapedRoot'; `$Host.UI.RawUI.WindowTitle = '$escapedTitle'; $command"
+    $safeTitle = $title -replace '[^A-Za-z0-9_-]', '-'
+    $windowLogPath = Join-Path $script:LogDirectory "$($script:RunTimestamp)-$safeTitle.log"
+    $escapedWindowLogPath = $windowLogPath.Replace("'", "''")
+    $windowCommand = "Set-Location -LiteralPath '$escapedRoot'; `$Host.UI.RawUI.WindowTitle = '$escapedTitle'; Write-Host 'Лог окна: $escapedWindowLogPath'; & { $command } 2>&1 | Tee-Object -FilePath '$escapedWindowLogPath' -Append"
     $encodedCommand = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($windowCommand))
-    Start-Process -FilePath "powershell.exe" -ArgumentList @("-NoExit", "-EncodedCommand", $encodedCommand) | Out-Null
+    Start-Process -FilePath "powershell.exe" -ArgumentList @("-NoProfile", "-NoExit", "-EncodedCommand", $encodedCommand) | Out-Null
 }
 
 function Test-LocalTcpPort([int]$port) {
@@ -45,7 +242,7 @@ function Test-LocalTcpPort([int]$port) {
     }
 }
 
-function Wait-ForTcpPort([int]$port, [int]$timeoutSeconds = 30) {
+function Wait-ForTcpPort([int]$port, [int]$timeoutSeconds = 60) {
     $deadline = (Get-Date).AddSeconds($timeoutSeconds)
     while ((Get-Date) -lt $deadline) {
         if (Test-LocalTcpPort $port) {
@@ -62,7 +259,8 @@ function Start-PortForwardWindow($title, $command, [int]$localPort) {
         return
     }
     Open-TerminalWindow $title $command
-    Wait-ForTcpPort $localPort
+    Start-Sleep -Seconds 2
+    Wait-ForTcpPort $localPort 60
 }
 
 function Wait-ForHttpEndpoint($url, [int]$timeoutSeconds = 60, $hostHeader = "") {
@@ -117,8 +315,19 @@ if ($Reset) {
 
 # ---------------------------------------------------------------
 Step "2/9" "Запуск целевого профиля Minikube"
-minikube start -p $MINIKUBE_PROFILE --driver=docker --cpus=2 --memory=2800mb
-Assert-NativeCommandSuccess "Запуск Minikube"
+$profiles = minikube profile list -o json | ConvertFrom-Json
+Assert-NativeCommandSuccess "Получение списка профилей Minikube"
+$targetProfile = $profiles.valid |
+    Where-Object { $_.Name -eq $MINIKUBE_PROFILE } |
+    Select-Object -First 1
+if ($targetProfile -and $targetProfile.Status -eq "Running") {
+    Write-Host "Профиль $MINIKUBE_PROFILE уже запущен — перезапуск пропущен"
+    kubectl config use-context $MINIKUBE_PROFILE
+    Assert-NativeCommandSuccess "Выбор kubectl-контекста Minikube"
+} else {
+    minikube start -p $MINIKUBE_PROFILE --driver=docker --cpus=2 --memory=2800mb
+    Assert-NativeCommandSuccess "Запуск Minikube"
+}
 
 # ---------------------------------------------------------------
 Step "3/9" "Включение аддонов (metrics-server, ingress)"
@@ -129,8 +338,40 @@ Assert-NativeCommandSuccess "Включение ingress"
 
 # Ждём, пока metrics-server и ingress-controller поднимутся
 Write-Host "Жду готовности metrics-server..."
-kubectl wait --for=condition=available deployment/metrics-server -n kube-system --timeout=3m
-Assert-NativeCommandSuccess "Ожидание metrics-server"
+try {
+    kubectl wait --for=condition=available deployment/metrics-server -n kube-system --timeout=3m
+    Assert-NativeCommandSuccess "Ожидание metrics-server"
+} catch {
+    Show-MetricsApiDiagnostics
+    throw
+}
+$metricsServerRestartSnapshot = Get-MetricsServerRestartSnapshot
+
+Write-Host "Проверяю доступность Metrics API..."
+$metricsApiAvailable = $false
+$metricsApiError = ""
+for ($attempt = 1; $attempt -le 6 -and -not $metricsApiAvailable; $attempt++) {
+    try {
+        $metricsApiResponse = kubectl get --raw=/apis/metrics.k8s.io/v1beta1/nodes --request-timeout=5s
+        Assert-NativeCommandSuccess "Проверка Metrics API"
+        if (-not $metricsApiResponse) {
+            throw "Metrics API вернул пустой ответ."
+        }
+        $metricsApiAvailable = $true
+    } catch {
+        $metricsApiError = $_.Exception.Message
+        if ($attempt -lt 6) {
+            Start-Sleep -Seconds 5
+        }
+    }
+}
+if ($metricsApiAvailable) {
+    Write-Host "Metrics API доступен."
+} else {
+    Write-Warning "Metrics API не стал доступен после 6 попыток: $metricsApiError"
+    Show-MetricsApiDiagnostics
+}
+
 Write-Host "Жду готовности ingress-controller..."
 kubectl wait --for=condition=available deployment/ingress-nginx-controller -n ingress-nginx --timeout=3m
 Assert-NativeCommandSuccess "Ожидание ingress-controller"
@@ -206,8 +447,9 @@ helm upgrade --install monitoring prometheus-community/kube-prometheus-stack `
   --wait --timeout 15m
 Assert-NativeCommandSuccess "Установка Helm-релиза monitoring"
 
-kubectl apply -f deploy/k8s/monitoring.yaml
-Assert-NativeCommandSuccess "Применение манифестов мониторинга"
+Invoke-KubectlWithRetry `
+    -Operation "Применение манифестов мониторинга" `
+    -Arguments @("apply", "-f", "deploy/k8s/monitoring.yaml", "--request-timeout=30s")
 
 # ждём Grafana по label, а не по жёсткому имени
 kubectl wait --for=condition=available deployment -l app.kubernetes.io/name=grafana -n monitoring --timeout=5m
@@ -239,12 +481,22 @@ Write-Host "Функциональная проверка аналитики..."
 
 Write-Host ""
 Write-Host "Проверка маршрута Ingress..."
-Wait-ForHttpEndpoint "http://127.0.0.1:18081/healthz" 60 "highload.local"
+try {
+    Wait-ForHttpEndpoint "http://127.0.0.1:18081/healthz" 60 "highload.local"
+} catch {
+    Show-ClusterDiagnostics
+    throw
+}
 
 Write-Host ""
 Write-Host "Проверка Grafana и Prometheus..."
-Wait-ForHttpEndpoint "http://127.0.0.1:3000/api/health"
-Wait-ForHttpEndpoint "http://127.0.0.1:9090/-/ready"
+try {
+    Wait-ForHttpEndpoint "http://127.0.0.1:3000/api/health"
+    Wait-ForHttpEndpoint "http://127.0.0.1:9090/-/ready"
+} catch {
+    Show-ClusterDiagnostics
+    throw
+}
 
 $targetDeadline = (Get-Date).AddSeconds(90)
 $goServiceTargets = @()
@@ -266,24 +518,56 @@ if ($unhealthyTargets.Count -gt 0) {
 Write-Host "Prometheus target go-service: up"
 
 Write-Host ""
-Write-Host "Проверка метрик HPA..."
+Write-Host "Проверка метрик узла и Pod'ов..."
+$nodeMetrics = $null
+$allPodMetrics = $null
 $podMetrics = $null
 $metricsError = ""
-for ($attempt = 0; $attempt -lt 12 -and -not $podMetrics; $attempt++) {
+for ($attempt = 0; $attempt -lt 12 -and (-not $nodeMetrics -or -not $allPodMetrics -or -not $podMetrics); $attempt++) {
     try {
-        $podMetrics = kubectl top pods -l app=go-service --no-headers
-        Assert-NativeCommandSuccess "Получение метрик Pod приложения"
+        if (-not $nodeMetrics) {
+            $nodeMetrics = kubectl top nodes --no-headers
+            Assert-NativeCommandSuccess "Получение метрик узлов"
+        }
+        if (-not $allPodMetrics) {
+            $allPodMetrics = kubectl top pods -n default --no-headers
+            Assert-NativeCommandSuccess "Получение метрик Pod'ов namespace default"
+        }
+        if (-not $podMetrics) {
+            $podMetrics = kubectl top pods -n default -l app=go-service --no-headers
+            Assert-NativeCommandSuccess "Получение метрик Pod приложения"
+        }
     } catch {
         $metricsError = $_.Exception.Message
-        Start-Sleep -Seconds 5
+        if ($attempt -lt 11) {
+            Start-Sleep -Seconds 5
+        }
     }
 }
+if ($nodeMetrics) {
+    Write-Host "kubectl top nodes:"
+    $nodeMetrics | ForEach-Object { Write-Host $_ }
+} else {
+    Write-Warning "Metrics API не вернул метрики узла: $metricsError"
+}
+if ($allPodMetrics) {
+    Write-Host "kubectl top pods -n default:"
+    $allPodMetrics | ForEach-Object { Write-Host $_ }
+} else {
+    Write-Warning "Metrics API не вернул метрики Pod'ов namespace default: $metricsError"
+}
 if ($podMetrics) {
+    Write-Host "Метрики Pod'ов go-service:"
     $podMetrics | ForEach-Object { Write-Host $_ }
 } else {
-    Write-Warning "Metrics API пока не вернул CPU/память Pod: $metricsError"
+    Write-Warning "Metrics API не вернул метрики Pod'ов go-service: $metricsError"
+}
+if (-not $nodeMetrics -or -not $allPodMetrics -or -not $podMetrics) {
+    Show-ClusterDiagnostics
 }
 
+kubectl get hpa go-service
+Assert-NativeCommandSuccess "Вывод состояния HPA"
 $hpa = (kubectl get hpa go-service -o json | ConvertFrom-Json)
 Assert-NativeCommandSuccess "Получение состояния HPA"
 $cpuMetric = @($hpa.status.currentMetrics | Where-Object { $_.type -eq "Resource" -and $_.resource.name -eq "cpu" })
@@ -291,6 +575,22 @@ if ($cpuMetric.Count -eq 0 -or $null -eq $cpuMetric[0].resource.current.averageU
     Write-Warning "HPA пока показывает CPU <unknown>; проверь metrics-server и kubectl top pods."
 } else {
     Write-Host "HPA CPU: $($cpuMetric[0].resource.current.averageUtilization)%"
+}
+
+$currentMetricsServerRestartSnapshot = Get-MetricsServerRestartSnapshot
+foreach ($podUid in $currentMetricsServerRestartSnapshot.Keys) {
+    $currentPod = $currentMetricsServerRestartSnapshot[$podUid]
+    Write-Host "metrics-server $($currentPod.Name): restart count $($currentPod.RestartCount)"
+    if ($metricsServerRestartSnapshot.ContainsKey($podUid)) {
+        $previousRestartCount = $metricsServerRestartSnapshot[$podUid].RestartCount
+        if ($currentPod.RestartCount -gt $previousRestartCount) {
+            Write-Warning "metrics-server перезапускался во время деплоя: $previousRestartCount -> $($currentPod.RestartCount)."
+        } else {
+            Write-Host "Новых перезапусков metrics-server во время деплоя нет."
+        }
+    } else {
+        Write-Warning "Pod metrics-server был пересоздан во время деплоя; restart count сброшен для нового Pod."
+    }
 }
 
 if ($RunLoadTest) {
@@ -330,3 +630,6 @@ Write-Host "Оставь открытыми окна tunnel и port-forward, п�
 if (-not $RunLoadTest) {
     Write-Host "Для отдельного пятиминутного Locust-теста запусти скрипт с параметром -RunLoadTest."
 }
+Write-Host "Полный лог запуска: $script:TranscriptPath"
+Stop-Transcript | Out-Null
+$script:TranscriptStarted = $false

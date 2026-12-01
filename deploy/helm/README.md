@@ -5,7 +5,17 @@ application and monitoring rollouts, opens separate PowerShell windows for the
 Minikube tunnel and port-forwards, and checks API health/readiness, analytics,
 Ingress routing, Grafana, Prometheus scraping, and HPA metrics. The optional
 `-RunLoadTest` switch starts the five-minute Locust test in its own window.
-The load test is opt-in because it consumes cluster resources.
+The load test is opt-in because it consumes cluster resources. An already
+running Minikube profile is reused rather than restarted. If the Metrics API
+does not become available, the script prints APIService status, metrics-server
+Pods/Service/endpoints/logs, and a direct Metrics API request for diagnosis. It
+also checks node and Pod metrics, prints the HPA status, and compares
+metrics-server restart counts before and after deployment. Port-forward
+windows start without loading the user's PowerShell profile, and the script
+allows up to 60 seconds for each local port to become available. Each run
+writes a full transcript and separate port-forward window logs under `logs/`;
+the directory is ignored by Git. An Ingress or Grafana/Prometheus health-check
+failure also records cluster, controller, Metrics API, and Docker diagnostics.
 
 The commands below use a single-node Minikube profile to leave memory for
 Docker Desktop and the monitoring stack. Build `go-service:1.0` from the
