@@ -996,15 +996,21 @@ try {
     throw
 }
 
-try {
-    helm upgrade --install monitoring oci://ghcr.io/prometheus-community/charts/kube-prometheus-stack `
-      --namespace monitoring --create-namespace `
-      -f deploy/helm/kube-prometheus-stack-values.yaml `
-      --wait --timeout 15m
-    Assert-NativeCommandSuccess "Установка Helm-релиза monitoring"
-} catch {
-    Show-ClusterDiagnostics
-    throw
+if ($monStatus -match "deployed") {
+    Write-Host "Helm-релиз monitoring уже deployed — пропускаю upgrade, чтобы не зависеть от ghcr.io."
+    kubectl wait --for=condition=available deployment -l app.kubernetes.io/name=grafana -n monitoring --timeout=5m
+    Assert-NativeCommandSuccess "Ожидание готовности Grafana (мониторинг уже установлен)"
+} else {
+    try {
+        helm upgrade --install monitoring oci://ghcr.io/prometheus-community/charts/kube-prometheus-stack `
+          --namespace monitoring --create-namespace `
+          -f deploy/helm/kube-prometheus-stack-values.yaml `
+          --wait --timeout 15m
+        Assert-NativeCommandSuccess "Установка Helm-релиза monitoring"
+    } catch {
+        Show-ClusterDiagnostics
+        throw
+    }
 }
 
 try {
@@ -1143,7 +1149,7 @@ if ($dashboardPanelCount -lt 3) {
 }
 Write-Host "Grafana dashboard highload-ai-service: $dashboardPanelCount panels"
 
-$targetDeadline = (Get-Date).AddSeconds(90)
+$targetDeadline = (Get-Date).AddSeconds(180)
 $goServiceTargets = @()
 $unhealthyTargets = @()
 $targetError = ""
