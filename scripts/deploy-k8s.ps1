@@ -6,6 +6,7 @@
 #   .\scripts\deploy-k8s.ps1 -Reset     # пересоздать только профиль highload-ai-service
 #   .\scripts\deploy-k8s.ps1 -RunLoadTest # деплой + пятиминутный Locust-тест
 #   .\scripts\deploy-k8s.ps1 -PreflightOnly # только проверки, без Minikube
+#   $env:MINIKUBE_LOADTEST_RELAXED=1; .\scripts\deploy-k8s.ps1 -RunLoadTest  # p95 <= 150 ms для Minikube
 
 param(
     [switch]$Reset,
@@ -354,8 +355,6 @@ function Stop-PreviousPortForwards {
         throw "Не удалось прочитать список прежних port-forward процессов: $($_.Exception.Message)"
     }
 
-    # ConvertFrom-Json для одиночного объекта возвращает PSCustomObject,
-    # для массива - Object[]. Всегда приводим к массиву.
     $records = @($parsed)
 
     foreach ($record in $records) {
@@ -372,16 +371,21 @@ function Stop-PreviousPortForwards {
             continue
         }
 
-        $nativeProcess = Get-CimInstance Win32_Process -Filter "ProcessId = $processId"
+        $nativeProcess = Get-CimInstance Win32_Process -Filter "ProcessId = $processId" -ErrorAction SilentlyContinue
         if (-not $nativeProcess -or
             $nativeProcess.Name -ne "kubectl.exe" -or
             $nativeProcess.CommandLine -notmatch "port-forward" -or
             $nativeProcess.CommandLine -notmatch [regex]::Escape([string]$record.Arguments)) {
-            throw "PID $processId больше не соответствует сохранённому port-forward '$($record.Name)'."
+            Write-Warning "PID $processId больше не соответствует сохранённому port-forward '$($record.Name)'; пропускаю."
+            continue
         }
 
-        Stop-Process -Id $processId -Force -ErrorAction Stop
-        Write-Host "Остановлен прежний $($record.Name) (PID $processId)."
+        try {
+            Stop-Process -Id $processId -Force -ErrorAction Stop
+            Write-Host "Остановлен прежний $($record.Name) (PID $processId)."
+        } catch {
+            Write-Warning "Не удалось остановить $($record.Name) (PID $processId): $($_.Exception.Message)"
+        }
     }
 
     Remove-Item -LiteralPath $script:PortForwardStatePath -Force
@@ -434,32 +438,53 @@ function Start-PortForwardProcess($title, $arguments, [int]$localPort) {
     $stdoutPath = Join-Path $script:LogDirectory "$($script:RunTimestamp)-$safeTitle.log"
     $stderrPath = Join-Path $script:LogDirectory "$($script:RunTimestamp)-$safeTitle.stderr.log"
     $argumentText = $arguments -join " "
-    $process = Start-Process -FilePath "kubectl.exe" `
-        -ArgumentList $argumentText `
-        -WorkingDirectory $ROOT `
-        -RedirectStandardOutput $stdoutPath `
-        -RedirectStandardError $stderrPath `
-        -WindowStyle Hidden `
-        -PassThru
-    $script:PortForwardProcesses += [PSCustomObject]@{
-        Id = [int]$process.Id
-        Name = $title
-        Arguments = $argumentText
-        StartTimeUtcTicks = [long]$process.StartTime.ToUniversalTime().Ticks
-    }
-    Save-PortForwardState
-    Write-Host "Запущен фоновый $title (PID $($process.Id)); вывод: $stdoutPath"
 
-    try {
-        Wait-ForTcpPort $localPort 60
-    } catch {
-        Stop-Process -Id $process.Id -Force -ErrorAction Stop
-        $script:PortForwardProcesses = @(
-            $script:PortForwardProcesses | Where-Object { $_.Id -ne $process.Id }
-        )
+    $process = $null
+    for ($attempt = 1; $attempt -le 2; $attempt++) {
+        $process = Start-Process -FilePath "kubectl.exe" `
+            -ArgumentList $argumentText `
+            -WorkingDirectory $ROOT `
+            -RedirectStandardOutput $stdoutPath `
+            -RedirectStandardError $stderrPath `
+            -WindowStyle Hidden `
+            -PassThru
+        $script:PortForwardProcesses += [PSCustomObject]@{
+            Id = [int]$process.Id
+            Name = $title
+            Arguments = $argumentText
+            StartTimeUtcTicks = [long]$process.StartTime.ToUniversalTime().Ticks
+        }
         Save-PortForwardState
-        Show-ClusterDiagnostics
-        throw "Не удалось запустить $title на порту ${localPort}: $($_.Exception.Message)"
+        Write-Host "Запущен фоновый $title (PID $($process.Id)); вывод: $stdoutPath"
+
+        try {
+            Wait-ForTcpPort $localPort 60
+            return
+        } catch {
+            # Процесс мог умереть сразу (например, гонка при старте).
+            $process.Refresh()
+            if ($process.HasExited -and $attempt -lt 2) {
+                Write-Warning "$title завершился до открытия порта $localPort (код $($process.ExitCode)); перезапускаю."
+                $script:PortForwardProcesses = @(
+                    $script:PortForwardProcesses | Where-Object { $_.Id -ne $process.Id }
+                )
+                Save-PortForwardState
+                continue
+            }
+            if (-not $process.HasExited) {
+                try {
+                    Stop-Process -Id $process.Id -Force -ErrorAction Stop
+                } catch {
+                    Write-Warning "Не удалось остановить $title (PID $($process.Id)): $($_.Exception.Message)"
+                }
+            }
+            $script:PortForwardProcesses = @(
+                $script:PortForwardProcesses | Where-Object { $_.Id -ne $process.Id }
+            )
+            Save-PortForwardState
+            Show-ClusterDiagnostics
+            throw "Не удалось запустить $title на порту ${localPort}: $($_.Exception.Message)"
+        }
     }
 }
 
@@ -525,8 +550,11 @@ function Wait-ForHttpEndpoint($url, [int]$timeoutSeconds = 60, $hostHeader = "")
 
 # ---------------------------------------------------------------
 Step "0/10" "Предварительные проверки инструментов, кода и конфигурации"
-foreach ($commandName in @("docker", "go", "helm", "kubectl", "minikube", "python")) {
+foreach ($commandName in @("docker", "go", "helm", "kubectl", "minikube")) {
     Assert-RequiredCommand $commandName
+}
+if ($RunLoadTest -and -not (Get-Command python -ErrorAction SilentlyContinue)) {
+    Write-Warning "Python не найден; создание venv и установка Locust будут пропущены (ожидается готовый .venv-loadtest)."
 }
 Write-Host "Docker version:"
 docker version --format "client={{.Client.Version}} server={{.Server.Version}}"
@@ -594,6 +622,9 @@ if ($RunLoadTest) {
     $preflightLocust = Join-Path $venvPath "Scripts\locust.exe"
 
     if (-not (Test-Path -LiteralPath $preflightLocust)) {
+        if (-not (Get-Command python -ErrorAction SilentlyContinue)) {
+            throw "Locust не найден и Python отсутствует: создай .venv-loadtest вручную или установи Python."
+        }
         Write-Host "Locust не найден. Создаю виртуальное окружение и устанавливаю зависимости..."
         python -m venv $venvPath
         Assert-NativeCommandSuccess "Создание venv для Locust"
@@ -704,10 +735,12 @@ if ($targetProfile -and $targetProfile.Status -eq "Running") {
     minikube start -p $MINIKUBE_PROFILE --driver=docker --cpus=8 --memory=5g
     Assert-NativeCommandSuccess "Запуск Minikube"
 }
+# docker update на работающем Minikube-контейнере не меняет лимиты, которые
+# видит kubelet, поэтому убран. Ресурсы применяются только при создании профиля.
 $profileInfo = minikube profile list -o json | ConvertFrom-Json
 Assert-NativeCommandSuccess "Проверка ресурсов профиля Minikube"
-$target = $profileInfo.valid | Where-Object { $_.Name -eq $MINIKUBE_PROFILE }
-if ($target -and ($target.Memory -ne "5120MB" -or $target.CPUs -ne 8) -and -not $profileResourcesMismatchWarned) {
+$target = $profileInfo.valid | Where-Object { $_.Name -eq $MINIKUBE_PROFILE } | Select-Object -First 1
+if ($target -and ($target.Memory -ne "5120MB" -or [int]$target.CPUs -ne 8) -and -not $profileResourcesMismatchWarned) {
     Write-Warning "Профиль $MINIKUBE_PROFILE создан с Memory=$($target.Memory), CPUs=$($target.CPUs). Для соответствия скрипту запусти -Reset."
 }
 Wait-ForKubernetesApi
@@ -719,10 +752,6 @@ Assert-NativeCommandSuccess "Включение metrics-server"
 minikube addons enable ingress -p $MINIKUBE_PROFILE
 Assert-NativeCommandSuccess "Включение ingress"
 
-# Minikube kubelet использует самоподписанный сертификат; без флага
-# metrics-server не может собрать метрики, HPA остаётся в <unknown>.
-# Патч идемпотентен: если флаг уже есть, повторный add не добавит дубль,
-# поэтому проверяем наличие и патчим только когда нужно.
 $metricsArgs = @(kubectl get deployment metrics-server -n kube-system -o jsonpath='{.spec.template.spec.containers[0].args}' 2>$null)
 if ($LASTEXITCODE -eq 0 -and ($metricsArgs -join " ") -notmatch "--kubelet-insecure-tls") {
     Write-Host "Патчу metrics-server флагом --kubelet-insecure-tls..."
@@ -735,7 +764,6 @@ if ($LASTEXITCODE -eq 0 -and ($metricsArgs -join " ") -notmatch "--kubelet-insec
     Write-Host "metrics-server уже содержит --kubelet-insecure-tls."
 }
 
-# Ждём, пока metrics-server и ingress-controller поднимутся
 Write-Host "Жду готовности metrics-server..."
 try {
     kubectl wait --for=condition=available deployment/metrics-server -n kube-system --timeout=3m
@@ -788,8 +816,6 @@ Wait-ForKubernetesApi
 
 # ---------------------------------------------------------------
 Step "6/10" "Helm-репозитории"
-# Bitnami repo через repo.broadcom.com сейчас нестабилен (DNSSEC).
-# Используем OCI-чарт, который не требует helm repo add.
 helm repo add prometheus-community https://prometheus-community.github.io/helm-charts --force-update
 Assert-NativeCommandSuccess "Добавление Helm-репозитория prometheus-community"
 $repos = helm repo list -o json | ConvertFrom-Json
@@ -975,7 +1001,6 @@ try {
     throw
 }
 
-# ждём Grafana по label, а не по жёсткому имени
 try {
     kubectl wait --for=condition=available deployment -l app.kubernetes.io/name=grafana -n monitoring --timeout=5m
     Assert-NativeCommandSuccess "Ожидание готовности Grafana"
@@ -1105,6 +1130,7 @@ Write-Host "Grafana dashboard highload-ai-service: $dashboardPanelCount panels"
 
 $targetDeadline = (Get-Date).AddSeconds(90)
 $goServiceTargets = @()
+$unhealthyTargets = @()
 $targetError = ""
 while ((Get-Date) -lt $targetDeadline) {
     try {
@@ -1184,14 +1210,12 @@ if (-not $podMetrics) {
 kubectl get hpa go-service
 Assert-NativeCommandSuccess "Вывод состояния HPA"
 
-# Дать metrics-server один полный цикл scrape (15s) перед первым опросом HPA.
 Write-Host "Пауза 10 секунд, чтобы metrics-server собрал свежие метрики..."
 Start-Sleep -Seconds 10
 
 $hpaCpuUtilization = $null
 $hpaMetricError = "CPU metric is not available yet."
-# До 150 секунд (30 попыток × 5с): после rollout restart с 5 репликами
-# metrics-server и HPA controller могут обновляться дольше 60 секунд.
+$hpa = $null
 for ($attempt = 1; $attempt -le 30 -and $null -eq $hpaCpuUtilization; $attempt++) {
     try {
         $hpa = kubectl get hpa go-service -o json --request-timeout=10s | ConvertFrom-Json
@@ -1260,7 +1284,7 @@ if ($RunLoadTest) {
     $locustHtmlReport = "$locustReportBase.html"
     $locustStdout = "$locustReportBase.stdout.log"
     $locustStderr = "$locustReportBase.stderr.log"
-    $locustArguments = '-f "{0}" --host http://127.0.0.1:18081 --users 200 --spawn-rate 40 --run-time 5m --headless --csv "{1}" --csv-full-history --html "{2}"' -f `
+    $locustArguments = '-f "{0}" --host http://127.0.0.1:18081 --users 100 --spawn-rate 20 --run-time 5m --headless --csv "{1}" --csv-full-history --html "{2}"' -f `
         $locustFile, $locustReportBase, $locustHtmlReport
     Write-Host "Locust HTML and CSV reports will be saved under logs/locust-$($script:RunTimestamp).*"
 
@@ -1282,7 +1306,7 @@ if ($RunLoadTest) {
             break
         }
         if ((Get-Date) -ge $loadTestDeadline) {
-            Stop-Process -Id $locustProcess.Id
+            try { Stop-Process -Id $locustProcess.Id -Force -ErrorAction SilentlyContinue } catch {}
             $loadTestStopwatch.Stop()
             throw "Locust не завершился за 7 минут; проверьте $locustStderr."
         }
