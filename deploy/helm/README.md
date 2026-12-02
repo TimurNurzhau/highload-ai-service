@@ -8,6 +8,8 @@ scraping, Redis connectivity/configuration, and HPA settings/metrics. It checks
 the published Ingress address and route. An already running
 Minikube profile is reused rather than restarted. `-Reset` deletes only
 the `highload-ai-service` profile; it does not touch other Minikube profiles.
+Use `-RestartProfile` to stop and then restart only this profile without deleting
+its data; this can free host resources before rebuilding and deploying.
 Each run rebuilds the service image, loads it into Minikube, and restarts the
 Deployment so the cluster does not keep running an older image with the same tag;
 it also records and enforces the 300 MiB image-size limit.
@@ -16,6 +18,19 @@ Helm release lookups retry transient API errors, and deployment failures collect
 Minikube, Kubernetes, and Docker diagnostics.
 Starting `minikube tunnel` requests administrator approval through Windows UAC;
 the run fails with diagnostics if the Ingress address is not published.
+Before touching the cluster, it runs Go race tests, `go vet`, Go build,
+PowerShell/Locust syntax checks, and Docker Compose validation. Run only these
+checks with `.\scripts\deploy-k8s.ps1 -PreflightOnly`; the full transcript is
+saved under `logs/`.
+The image is built and size-checked before this script starts Minikube, reducing
+resource contention when the profile is stopped.
+
+The script generates or reuses the Grafana admin password in the ignored local
+file `logs/grafana-admin-password.txt`, provisions it as a Kubernetes Secret,
+and does not print the password to the transcript.
+The single-node low-memory profile disables kube-state-metrics and node-exporter;
+the application ServiceMonitor, PrometheusRule, Prometheus, and Grafana remain
+enabled.
 
 The optional `-RunLoadTest` runs a five-minute Locust test through Ingress and
 keeps the deployment script active while it records HPA and Pod metrics every
@@ -26,10 +41,14 @@ application replicas.
 HTML/CSV reports and raw Locust logs are written under `logs/` (ignored by
 Git). The load test is opt-in because it consumes cluster resources.
 
-If the Metrics API does not become available, the script prints APIService
-status, metrics-server Pods/Service/endpoints/logs, and a direct Metrics API
-request for diagnosis. It also checks node and Pod metrics and compares
-metrics-server restart counts before and after deployment. Port-forward windows
+If metrics-server or the ingress controller is initially unhealthy, the script
+records diagnostics and continues the stack update to give the resource-light
+configuration a chance to recover the cluster. Final Ingress route and HPA
+metrics checks remain strict. If the Metrics API does not become available, the
+script prints APIService status, metrics-server Pods/Service/endpoints/logs,
+and a direct Metrics API request for diagnosis. It also checks node and Pod
+metrics and compares metrics-server restart counts before and after deployment.
+Port-forward windows
 start without loading the user's PowerShell profile, and the script allows up
 to 60 seconds for each local port to become available. Each run writes a full
 transcript and separate port-forward window logs under `logs/`. An Ingress or
@@ -70,6 +89,22 @@ helm upgrade --install redis bitnami/redis `
 kubectl apply -f deploy/k8s/go-service.yaml -f deploy/k8s/hpa.yaml -f deploy/k8s/ingress.yaml
 kubectl rollout status statefulset/redis-master --timeout=5m
 kubectl rollout status deployment/go-service --timeout=5m
+
+kubectl create namespace monitoring --dry-run=client -o yaml | kubectl apply -f -
+New-Item -ItemType Directory -Path logs -Force | Out-Null
+$grafanaPasswordPath = "logs\grafana-admin-password.txt"
+if (-not (Test-Path $grafanaPasswordPath)) {
+  [System.IO.File]::WriteAllText(
+    (Join-Path (Get-Location) $grafanaPasswordPath),
+    ([Guid]::NewGuid().ToString("N") + [Guid]::NewGuid().ToString("N"))
+  )
+}
+$grafanaSecret = kubectl create secret generic monitoring-grafana-admin `
+  --namespace monitoring `
+  --from-literal=admin-user=admin `
+  --from-file="admin-password=$grafanaPasswordPath" `
+  --dry-run=client -o yaml
+$grafanaSecret | kubectl apply -f -
 
 helm upgrade --install monitoring prometheus-community/kube-prometheus-stack `
   --namespace monitoring --create-namespace `

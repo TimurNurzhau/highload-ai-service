@@ -21,17 +21,27 @@ Go, Redis, Docker Compose, Kubernetes, Helm, Prometheus, Grafana, Locust.
 Нужны Docker и Docker Compose. Из корня проекта выполните:
 
 ```powershell
+New-Item -ItemType Directory -Path logs -Force | Out-Null
+$grafanaPasswordPath = "logs\grafana-admin-password.txt"
+if (-not (Test-Path $grafanaPasswordPath)) {
+    [System.IO.File]::WriteAllText(
+        $grafanaPasswordPath,
+        ([Guid]::NewGuid().ToString("N") + [Guid]::NewGuid().ToString("N"))
+    )
+}
+$env:GRAFANA_ADMIN_PASSWORD = [System.IO.File]::ReadAllText($grafanaPasswordPath)
 docker compose up -d --build
 docker compose ps
 ```
+
+Grafana login is `admin`; the generated password is stored in the Git-ignored
+`logs/grafana-admin-password.txt`.
 
 Сервисы будут доступны по адресам:
 
 - API: `http://localhost:8080`
 - Prometheus: `http://localhost:9090`
 - Grafana: `http://localhost:3000`
-
-Для локальной конфигурации Grafana заданы логин и пароль `admin` / `admin`. Не используйте эти учётные данные в публичной или производственной среде.
 
 Остановить сервисы:
 
@@ -106,6 +116,15 @@ GET /metrics
 
 ## Проверки
 
+Перед развёртыванием `.\scripts\deploy-k8s.ps1` автоматически запускает
+race-тесты Go, `go vet`, сборку Go-пакетов, проверку синтаксиса PowerShell и
+Locust, а также проверку Docker Compose. Выполнить только этот этап и сохранить
+результат в `logs/` можно командой:
+
+```powershell
+.\scripts\deploy-k8s.ps1 -PreflightOnly
+```
+
 Запустить тесты Go с включённым race detector:
 
 ```powershell
@@ -124,7 +143,9 @@ go test ./internal/services -run '^$' -bench 'BenchmarkTenantAnalyticsAdd' -benc
 Проверить конфигурацию Docker Compose:
 
 ```powershell
+$env:GRAFANA_ADMIN_PASSWORD = "compose-validation-only"
 docker compose config --quiet
+Remove-Item Env:\GRAFANA_ADMIN_PASSWORD
 ```
 
 Проверить точность анализа на тестовом наборе данных:
@@ -138,6 +159,10 @@ docker compose config --quiet
 accuracy, false-positive rate, recall и precision. При самостоятельном запуске
 полный вывод сохраняется в `logs/validate-<timestamp>.log`; при запуске из
 deploy-скрипта он попадает в общий transcript деплоя.
+
+Для локального CPU-профиля при запущенном сервисе выполните
+`.\scripts\profile.ps1 -Seconds 30`. Профиль, сводка `pprof -top` и transcript
+сохраняются в `logs/`; этот шаг диагностический и не заменяет Locust-тест.
 
 ## GitHub Actions
 
@@ -154,6 +179,16 @@ Compose и сборку Docker-образа с проверкой лимита 3
 развёртывания в Minikube, а не текущий статус кластера. Они не заменяют
 полноценный длительный нагрузочный тест; перед скриншотами запустите
 автоматизированное развёртывание и обновите результаты фактическими логами.
+
+Если профиль Minikube перегружен, можно безопасно остановить и затем заново
+запустить только профиль проекта, не удаляя его данные:
+
+```powershell
+.\scripts\deploy-k8s.ps1 -RestartProfile
+```
+
+Этот режим сначала останавливает профиль, затем собирает образ и выполняет
+обычный deploy. Он несовместим с `-Reset`.
 
 ### Go и локальный запуск
 
@@ -210,6 +245,12 @@ python -m venv .venv-loadtest
 фактические показатели не достигли 1000 среднего RPS, p95 ниже 50 мс, нуля
 ошибок и четырёх Ready-реплик. До успешного запуска эти показатели не считаются
 подтверждёнными.
+
+Проверка маршрута Ingress выполняется через локальный port-forward с Host
+`highload.local`; отдельный `minikube tunnel` не требуется. Port-forward процессы
+работают в фоне, их PID сохраняются в `logs/deploy-k8s-port-forwards.json` и
+останавливаются при следующем запуске deploy-скрипта. Прямой адрес Minikube
+может быть недоступен с хоста Windows.
 
 ## Развёртывание в Kubernetes
 
