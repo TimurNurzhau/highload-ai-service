@@ -12,6 +12,8 @@ import (
 	"github.com/TimurNurzhau/highload-ai-service/internal/storage"
 )
 
+const maxTenantIDLength = 128
+
 // IngestHandler принимает POST /ingest.
 type IngestHandler struct {
 	redis     *storage.RedisCache
@@ -65,6 +67,9 @@ func (h *IngestHandler) Ingest(w http.ResponseWriter, r *http.Request) {
 func validateMetric(m models.Metric) error {
 	if m.Tenant == "" {
 		return errString("tenant is required")
+	}
+	if len(m.Tenant) > maxTenantIDLength {
+		return errString("tenant must be at most 128 bytes")
 	}
 	if m.Timestamp.IsZero() {
 		return errString("timestamp is required")

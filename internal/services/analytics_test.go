@@ -141,6 +141,58 @@ func TestAnalyticsServiceChannel(t *testing.T) {
 	}
 }
 
+func TestAnalyticsServiceEvictsLeastRecentlyUsedTenantAtCapacity(t *testing.T) {
+	svc := newAnalyticsService(newNopLogger(t), 2, time.Hour)
+	defer svc.Stop()
+
+	for _, tenant := range []string{"older", "newer"} {
+		if !svc.Ingest(mustMetric(tenant, 1)) {
+			t.Fatalf("Ingest(%q) was rejected", tenant)
+		}
+		waitForTenantPending(t, svc, tenant, 0)
+	}
+
+	svc.mu.Lock()
+	svc.tenants["older"].lastSeen = time.Now().Add(-2 * time.Minute)
+	svc.tenants["newer"].lastSeen = time.Now().Add(-time.Minute)
+	svc.mu.Unlock()
+
+	if !svc.Ingest(mustMetric("new", 1)) {
+		t.Fatal("Ingest(new) was rejected")
+	}
+	waitForTenantPending(t, svc, "new", 0)
+
+	if _, ok := svc.Analyze("older"); ok {
+		t.Fatal("least recently used tenant was not evicted")
+	}
+	if _, ok := svc.Analyze("newer"); !ok {
+		t.Fatal("more recently used tenant was evicted")
+	}
+}
+
+func TestAnalyticsServiceExpiresIdleTenant(t *testing.T) {
+	svc := newAnalyticsService(newNopLogger(t), 2, time.Minute)
+	defer svc.Stop()
+
+	if !svc.Ingest(mustMetric("idle", 1)) {
+		t.Fatal("Ingest(idle) was rejected")
+	}
+	waitForTenantPending(t, svc, "idle", 0)
+
+	svc.mu.Lock()
+	svc.tenants["idle"].lastSeen = time.Now().Add(-2 * time.Minute)
+	svc.mu.Unlock()
+
+	if !svc.Ingest(mustMetric("active", 1)) {
+		t.Fatal("Ingest(active) was rejected")
+	}
+	waitForTenantPending(t, svc, "active", 0)
+
+	if _, ok := svc.Analyze("idle"); ok {
+		t.Fatal("idle tenant was not expired")
+	}
+}
+
 func TestAnalyticsServiceAnalyzeReturnsLatestAnomaly(t *testing.T) {
 	svc := NewAnalyticsService(newNopLogger(t))
 	defer svc.Stop()
@@ -162,6 +214,25 @@ func TestAnalyticsServiceAnalyzeReturnsLatestAnomaly(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 	t.Fatal("analytics service did not process all 31 metrics")
+}
+
+func waitForTenantPending(t *testing.T, svc *AnalyticsService, tenant string, want int) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		svc.mu.RLock()
+		state, ok := svc.tenants[tenant]
+		pending := -1
+		if ok {
+			pending = state.pending
+		}
+		svc.mu.RUnlock()
+		if pending == want {
+			return
+		}
+		time.Sleep(time.Millisecond)
+	}
+	t.Fatalf("tenant %q pending count did not become %d", tenant, want)
 }
 
 func TestAnalyticsServiceStopIsSafeWithConcurrentIngest(t *testing.T) {

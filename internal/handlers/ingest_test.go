@@ -53,6 +53,15 @@ func TestValidateMetric(t *testing.T) {
 			wantErr: "tenant is required",
 		},
 		{
+			name: "tenant too long",
+			metric: func() models.Metric {
+				m := validMetric
+				m.Tenant = strings.Repeat("a", maxTenantIDLength+1)
+				return m
+			}(),
+			wantErr: "tenant must be at most 128 bytes",
+		},
+		{
 			name: "missing timestamp",
 			metric: func() models.Metric {
 				m := validMetric
