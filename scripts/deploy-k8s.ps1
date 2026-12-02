@@ -2,11 +2,14 @@
 # Полное развёртывание highload-ai-service в Minikube с нуля.
 # Использование:
 #   .\scripts\deploy-k8s.ps1            # обычный запуск (сохраняет существующий кластер)
+#   .\scripts\deploy-k8s.ps1 -RestartProfile # перезапустить профиль без удаления данных
 #   .\scripts\deploy-k8s.ps1 -Reset     # пересоздать только профиль highload-ai-service
 
 param(
     [switch]$Reset,
-    [switch]$RunLoadTest
+    [switch]$RunLoadTest,
+    [switch]$PreflightOnly,
+    [switch]$RestartProfile
 )
 
 $ErrorActionPreference = "Stop"
@@ -17,14 +20,21 @@ Set-Location $ROOT
 
 $script:RunTimestamp = Get-Date -Format "yyyyMMdd-HHmmss"
 $script:LogDirectory = Join-Path $ROOT "logs"
+$script:PortForwardStatePath = Join-Path $script:LogDirectory "deploy-k8s-port-forwards.json"
+$script:PortForwardProcesses = @()
 New-Item -ItemType Directory -Path $script:LogDirectory -Force | Out-Null
 $script:TranscriptPath = Join-Path $script:LogDirectory "deploy-k8s-$($script:RunTimestamp).log"
 $script:TranscriptStarted = $false
 trap {
     if ($script:TranscriptStarted) {
         Write-Host "Скрипт завершился с ошибкой: $($_.Exception.Message)" -ForegroundColor Red
-        Stop-Transcript | Out-Null
-        $script:TranscriptStarted = $false
+        try {
+            Stop-Transcript -ErrorAction Stop | Out-Null
+        } catch {
+            Write-Warning "Не удалось корректно закрыть transcript: $($_.Exception.Message)"
+        } finally {
+            $script:TranscriptStarted = $false
+        }
     }
     throw
 }
@@ -40,6 +50,12 @@ function Step($n, $msg) {
 function Assert-NativeCommandSuccess($operation) {
     if ($LASTEXITCODE -ne 0) {
         throw "$operation завершилась с кодом $LASTEXITCODE."
+    }
+}
+
+function Assert-RequiredCommand($name) {
+    if (-not (Get-Command $name -ErrorAction SilentlyContinue)) {
+        throw "Не найдена обязательная команда '$name' в PATH."
     }
 }
 
@@ -303,22 +319,57 @@ function Invoke-HelmWithRetry {
     throw "$Operation не выполнена после $Attempts попыток: $lastError"
 }
 
-function Open-TerminalWindow($title, $command, [switch]$RunAsAdmin) {
-    $escapedRoot = $ROOT.Replace("'", "''")
-    $escapedTitle = $title.Replace("'", "''")
-    $safeTitle = $title -replace '[^A-Za-z0-9_-]', '-'
-    $windowLogPath = Join-Path $script:LogDirectory "$($script:RunTimestamp)-$safeTitle.log"
-    $escapedWindowLogPath = $windowLogPath.Replace("'", "''")
-    $windowCommand = "Set-Location -LiteralPath '$escapedRoot'; `$Host.UI.RawUI.WindowTitle = '$escapedTitle'; Write-Host 'Лог окна: $escapedWindowLogPath'; & { $command } 2>&1 | Tee-Object -FilePath '$escapedWindowLogPath' -Append"
-    $encodedCommand = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($windowCommand))
-    if ($RunAsAdmin) {
-        Start-Process -FilePath "powershell.exe" `
-            -ArgumentList @("-NoProfile", "-NoExit", "-EncodedCommand", $encodedCommand) `
-            -Verb RunAs | Out-Null
-    } else {
-        Start-Process -FilePath "powershell.exe" `
-            -ArgumentList @("-NoProfile", "-NoExit", "-EncodedCommand", $encodedCommand) | Out-Null
+function Save-PortForwardState {
+    if ($script:PortForwardProcesses.Count -eq 0) {
+        if (Test-Path -LiteralPath $script:PortForwardStatePath) {
+            Remove-Item -LiteralPath $script:PortForwardStatePath -Force
+        }
+        return
     }
+
+    $stateJson = ConvertTo-Json -InputObject @($script:PortForwardProcesses) -Depth 3
+    [System.IO.File]::WriteAllText(
+        $script:PortForwardStatePath,
+        $stateJson,
+        ([System.Text.UTF8Encoding]::new($false))
+    )
+}
+
+function Stop-PreviousPortForwards {
+    if (-not (Test-Path -LiteralPath $script:PortForwardStatePath)) {
+        return
+    }
+
+    try {
+        $records = @(Get-Content -LiteralPath $script:PortForwardStatePath -Raw | ConvertFrom-Json)
+    } catch {
+        throw "Не удалось прочитать список прежних port-forward процессов: $($_.Exception.Message)"
+    }
+
+    foreach ($record in $records) {
+        $processId = [int]$record.Id
+        $process = Get-Process -Id $processId -ErrorAction SilentlyContinue
+        if (-not $process) {
+            continue
+        }
+        if ($process.StartTime.ToUniversalTime().Ticks -ne [long]$record.StartTimeUtcTicks) {
+            Write-Warning "PID $processId уже принадлежит другому процессу; не останавливаю его."
+            continue
+        }
+
+        $nativeProcess = Get-CimInstance Win32_Process -Filter "ProcessId = $processId"
+        if (-not $nativeProcess -or
+            $nativeProcess.Name -ne "kubectl.exe" -or
+            $nativeProcess.CommandLine -notmatch "port-forward" -or
+            $nativeProcess.CommandLine -notmatch [regex]::Escape([string]$record.Arguments)) {
+            throw "PID $processId больше не соответствует сохранённому port-forward '$($record.Name)'."
+        }
+
+        Stop-Process -Id $processId -Force -ErrorAction Stop
+        Write-Host "Остановлен прежний $($record.Name) (PID $processId)."
+    }
+
+    Remove-Item -LiteralPath $script:PortForwardStatePath -Force
 }
 
 function Test-LocalTcpPort([int]$port) {
@@ -344,18 +395,56 @@ function Wait-ForTcpPort([int]$port, [int]$timeoutSeconds = 60) {
     throw "Локальный порт $port не открылся за $timeoutSeconds секунд."
 }
 
-function Start-PortForwardWindow($title, $command, [int]$localPort) {
+function Start-PortForwardProcess($title, $arguments, [int]$localPort) {
+    $healthUrl = ""
+    $hostHeader = ""
+    switch ($title) {
+        "API port-forward" { $healthUrl = "http://127.0.0.1:$localPort/healthz" }
+        "Ingress port-forward" {
+            $healthUrl = "http://127.0.0.1:$localPort/healthz"
+            $hostHeader = "highload.local"
+        }
+        "Prometheus port-forward" { $healthUrl = "http://127.0.0.1:$localPort/-/ready" }
+        "Grafana port-forward" { $healthUrl = "http://127.0.0.1:$localPort/api/health" }
+        default { throw "Неизвестный тип port-forward: $title" }
+    }
+
     if (Test-LocalTcpPort $localPort) {
-        Write-Host "Порт $localPort уже занят; проверю доступный на нём сервис."
+        Wait-ForHttpEndpoint $healthUrl 10 $hostHeader
+        Write-Host "Порт $localPort уже обслуживается проверенным $title; повторное окно не создаю."
         return
     }
-    Open-TerminalWindow $title $command
-    Start-Sleep -Seconds 2
+
+    $safeTitle = $title -replace '[^A-Za-z0-9_-]', '-'
+    $stdoutPath = Join-Path $script:LogDirectory "$($script:RunTimestamp)-$safeTitle.log"
+    $stderrPath = Join-Path $script:LogDirectory "$($script:RunTimestamp)-$safeTitle.stderr.log"
+    $argumentText = $arguments -join " "
+    $process = Start-Process -FilePath "kubectl.exe" `
+        -ArgumentList $argumentText `
+        -WorkingDirectory $ROOT `
+        -RedirectStandardOutput $stdoutPath `
+        -RedirectStandardError $stderrPath `
+        -WindowStyle Hidden `
+        -PassThru
+    $script:PortForwardProcesses += [PSCustomObject]@{
+        Id = [int]$process.Id
+        Name = $title
+        Arguments = $argumentText
+        StartTimeUtcTicks = [long]$process.StartTime.ToUniversalTime().Ticks
+    }
+    Save-PortForwardState
+    Write-Host "Запущен фоновый $title (PID $($process.Id)); вывод: $stdoutPath"
+
     try {
         Wait-ForTcpPort $localPort 60
     } catch {
+        Stop-Process -Id $process.Id -Force -ErrorAction Stop
+        $script:PortForwardProcesses = @(
+            $script:PortForwardProcesses | Where-Object { $_.Id -ne $process.Id }
+        )
+        Save-PortForwardState
         Show-ClusterDiagnostics
-        throw
+        throw "Не удалось запустить $title на порту ${localPort}: $($_.Exception.Message)"
     }
 }
 
@@ -383,36 +472,6 @@ function Wait-ForServiceEndpoints {
     }
 
     throw "У сервиса $Namespace/$Service нет Ready endpoints за $TimeoutSeconds секунд."
-}
-
-function Wait-ForIngressAddress {
-    param([int]$TimeoutSeconds = 120)
-
-    $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
-    $lastError = "Ingress status does not contain an IP or hostname."
-    while ((Get-Date) -lt $deadline) {
-        try {
-            $ingress = kubectl get ingress go-service -o json --request-timeout=10s | ConvertFrom-Json
-            Assert-NativeCommandSuccess "Получение статуса Ingress"
-            $addressRecord = @(
-                $ingress.status.loadBalancer.ingress |
-                    Where-Object { $_.ip -or $_.hostname } |
-                    Select-Object -First 1
-            )
-            if ($addressRecord.Count -gt 0) {
-                if ($addressRecord[0].ip) {
-                    return [string]$addressRecord[0].ip
-                }
-                return [string]$addressRecord[0].hostname
-            }
-        } catch {
-            $lastError = $_.Exception.Message
-        }
-        Start-Sleep -Seconds 5
-    }
-
-    Show-ClusterDiagnostics
-    throw "Ingress ADDRESS не появился за $TimeoutSeconds секунд: $lastError. Убедитесь, что Minikube tunnel работает с правами администратора."
 }
 
 function Wait-ForHttpEndpoint($url, [int]$timeoutSeconds = 60, $hostHeader = "") {
@@ -450,7 +509,130 @@ function Wait-ForHttpEndpoint($url, [int]$timeoutSeconds = 60, $hostHeader = "")
 }
 
 # ---------------------------------------------------------------
-Step "1/9" "Очистка старых профилей Minikube (если -Reset)"
+Step "0/10" "Предварительные проверки инструментов, кода и конфигурации"
+foreach ($commandName in @("docker", "go", "helm", "kubectl", "minikube", "python")) {
+    Assert-RequiredCommand $commandName
+}
+Write-Host "Docker version:"
+docker version --format "client={{.Client.Version}} server={{.Server.Version}}"
+Assert-NativeCommandSuccess "Проверка Docker daemon"
+
+Write-Host ""
+Write-Host "Go race tests..."
+go test -race -count=1 ./...
+Assert-NativeCommandSuccess "Go race tests"
+
+Write-Host ""
+Write-Host "go vet..."
+go vet ./...
+Assert-NativeCommandSuccess "go vet"
+
+Write-Host ""
+Write-Host "Go build..."
+go build ./...
+Assert-NativeCommandSuccess "Go build"
+
+Write-Host ""
+Write-Host "PowerShell syntax..."
+$powerShellFiles = Get-ChildItem -Path (Join-Path $ROOT "scripts") -Filter *.ps1 -Recurse
+foreach ($powerShellFile in $powerShellFiles) {
+    $tokens = $null
+    $parseErrors = $null
+    [System.Management.Automation.Language.Parser]::ParseFile(
+        $powerShellFile.FullName,
+        [ref]$tokens,
+        [ref]$parseErrors
+    ) | Out-Null
+    if ($parseErrors.Count -gt 0) {
+        $messages = ($parseErrors | ForEach-Object { $_.Message }) -join "; "
+        throw "PowerShell syntax errors in $($powerShellFile.FullName): $messages"
+    }
+}
+Write-Host "PowerShell scripts parsed: $($powerShellFiles.Count)"
+
+Write-Host ""
+Write-Host "Locust scenario syntax..."
+python -c "import ast,pathlib; ast.parse(pathlib.Path('loadtest/locustfile.py').read_text(encoding='utf-8'))"
+Assert-NativeCommandSuccess "Locust Python syntax"
+
+Write-Host ""
+Write-Host "Docker Compose configuration..."
+$previousGrafanaPassword = $env:GRAFANA_ADMIN_PASSWORD
+try {
+    $env:GRAFANA_ADMIN_PASSWORD = "compose-validation-only"
+    docker compose config --quiet
+    Assert-NativeCommandSuccess "Docker Compose configuration"
+} finally {
+    if ($null -eq $previousGrafanaPassword) {
+        Remove-Item Env:\GRAFANA_ADMIN_PASSWORD -ErrorAction SilentlyContinue
+    } else {
+        $env:GRAFANA_ADMIN_PASSWORD = $previousGrafanaPassword
+    }
+}
+
+if ($RunLoadTest) {
+    $preflightLocust = Join-Path $ROOT ".venv-loadtest\Scripts\locust.exe"
+    if (-not (Test-Path -LiteralPath $preflightLocust)) {
+        throw "Locust не найден: $preflightLocust. Установите зависимости loadtest/requirements.txt в .venv-loadtest."
+    }
+    & $preflightLocust --version
+    Assert-NativeCommandSuccess "Проверка Locust CLI"
+}
+Write-Host "Предварительные проверки пройдены." -ForegroundColor Green
+if ($PreflightOnly) {
+    Write-Host "Preflight-only mode: Minikube deployment was not started."
+    Write-Host "Полный лог проверки: $script:TranscriptPath"
+    Stop-Transcript | Out-Null
+    $script:TranscriptStarted = $false
+    exit 0
+}
+
+if ($Reset -and $RestartProfile) {
+    throw "-Reset and -RestartProfile cannot be combined."
+}
+Write-Host "Завершение прежних процессов port-forward (если есть)..."
+Stop-PreviousPortForwards
+
+if ($RestartProfile) {
+    Write-Host "RestartProfile: stopping only $MINIKUBE_PROFILE without deleting its data."
+    $profiles = minikube profile list -o json | ConvertFrom-Json
+    Assert-NativeCommandSuccess "Получение списка профилей Minikube"
+    $targetProfile = $profiles.valid |
+        Where-Object { $_.Name -eq $MINIKUBE_PROFILE } |
+        Select-Object -First 1
+    $containerRunning = $false
+    $containerState = docker inspect --format '{{.State.Running}}' $MINIKUBE_PROFILE 2>$null
+    if ($LASTEXITCODE -eq 0 -and ([string]$containerState).Trim() -eq "true") {
+        $containerRunning = $true
+    } elseif ($targetProfile -and $targetProfile.Status -eq "Running") {
+        $containerRunning = $true
+    }
+    if ($targetProfile -and $containerRunning) {
+        minikube stop -p $MINIKUBE_PROFILE
+        Assert-NativeCommandSuccess "Остановка профиля Minikube $MINIKUBE_PROFILE"
+    } else {
+        Write-Host "Профиль $MINIKUBE_PROFILE не запущен; остановка не требуется."
+    }
+}
+
+# ---------------------------------------------------------------
+Step "1/10" "Сборка Docker-образа до старта Minikube"
+$imageSizeOutput = $null
+docker build -t go-service:1.0 .
+Assert-NativeCommandSuccess "Сборка Docker-образа go-service:1.0"
+$imageSizeOutput = docker image inspect go-service:1.0 --format '{{.Size}}'
+Assert-NativeCommandSuccess "Получение размера Docker-образа"
+$imageSizeBytes = [int64]::Parse(
+    ([string]$imageSizeOutput).Trim(),
+    [System.Globalization.CultureInfo]::InvariantCulture
+)
+$imageSizeMiB = $imageSizeBytes / 1MB
+Write-Host ("Docker image size: {0:N1} MiB ({1} bytes)" -f $imageSizeMiB, $imageSizeBytes)
+if ($imageSizeBytes -ge (300 * 1MB)) {
+    throw "Docker-образ имеет размер $imageSizeMiB MiB; требуется меньше 300 MiB."
+}
+
+Step "2/10" "Очистка старых профилей Minikube (если -Reset)"
 if ($Reset) {
     $profiles = minikube profile list -o json 2>$null | ConvertFrom-Json
     Assert-NativeCommandSuccess "Получение списка профилей Minikube"
@@ -469,7 +651,7 @@ if ($Reset) {
 }
 
 # ---------------------------------------------------------------
-Step "2/9" "Запуск целевого профиля Minikube"
+Step "3/10" "Запуск целевого профиля Minikube"
 $profiles = minikube profile list -o json | ConvertFrom-Json
 Assert-NativeCommandSuccess "Получение списка профилей Minikube"
 $targetProfile = $profiles.valid |
@@ -480,13 +662,15 @@ if ($targetProfile -and $targetProfile.Status -eq "Running") {
     kubectl config use-context $MINIKUBE_PROFILE
     Assert-NativeCommandSuccess "Выбор kubectl-контекста Minikube"
 } else {
-    minikube start -p $MINIKUBE_PROFILE --driver=docker --cpus=2 --memory=2800mb
+    minikube start -p $MINIKUBE_PROFILE --driver=docker --cpus=8 --memory=5g
     Assert-NativeCommandSuccess "Запуск Minikube"
 }
+docker update --cpus=8 --memory=5g --memory-swap=5g $MINIKUBE_PROFILE
+Assert-NativeCommandSuccess "Обновление ресурсов Docker контейнера Minikube"
 Wait-ForKubernetesApi
 
 # ---------------------------------------------------------------
-Step "3/9" "Включение аддонов (metrics-server, ingress)"
+Step "4/10" "Включение аддонов (metrics-server, ingress)"
 minikube addons enable metrics-server -p $MINIKUBE_PROFILE
 Assert-NativeCommandSuccess "Включение metrics-server"
 minikube addons enable ingress -p $MINIKUBE_PROFILE
@@ -499,7 +683,7 @@ try {
     Assert-NativeCommandSuccess "Ожидание metrics-server"
 } catch {
     Show-MetricsApiDiagnostics
-    throw
+    Write-Warning "metrics-server is not Ready; continuing to update the stack. Final HPA checks will still fail if metrics remain unavailable."
 }
 $metricsServerRestartSnapshot = Get-MetricsServerRestartSnapshot
 
@@ -534,30 +718,17 @@ try {
     Assert-NativeCommandSuccess "Ожидание ingress-controller"
 } catch {
     Show-ClusterDiagnostics
-    throw
+    Write-Warning "Ingress controller is not Ready yet; continuing deployment. Final route checks will fail if it does not recover."
 }
 
 # ---------------------------------------------------------------
-Step "4/9" "Сборка и загрузка образа go-service:1.0"
-docker build -t go-service:1.0 .
-Assert-NativeCommandSuccess "Сборка Docker-образа go-service:1.0"
-$imageSizeOutput = docker image inspect go-service:1.0 --format '{{.Size}}'
-Assert-NativeCommandSuccess "Получение размера Docker-образа"
-$imageSizeBytes = [int64]::Parse(
-    ([string]$imageSizeOutput).Trim(),
-    [System.Globalization.CultureInfo]::InvariantCulture
-)
-$imageSizeMiB = $imageSizeBytes / 1MB
-Write-Host ("Docker image size: {0:N1} MiB ({1} bytes)" -f $imageSizeMiB, $imageSizeBytes)
-if ($imageSizeBytes -ge (300 * 1MB)) {
-    throw "Docker-образ имеет размер $imageSizeMiB MiB; требуется меньше 300 MiB."
-}
+Step "5/10" "Загрузка образа go-service:1.0 в Minikube"
 minikube image load go-service:1.0 -p $MINIKUBE_PROFILE
 Assert-NativeCommandSuccess "Загрузка образа go-service:1.0 в Minikube"
 Wait-ForKubernetesApi
 
 # ---------------------------------------------------------------
-Step "5/9" "Helm-репозитории"
+Step "6/10" "Helm-репозитории"
 helm repo add bitnami https://charts.bitnami.com/bitnami --force-update
 Assert-NativeCommandSuccess "Добавление Helm-репозитория bitnami"
 helm repo add prometheus-community https://prometheus-community.github.io/helm-charts --force-update
@@ -573,7 +744,7 @@ helm repo update
 Assert-NativeCommandSuccess "Обновление Helm-репозиториев"
 
 # ---------------------------------------------------------------
-Step "6/9" "Redis через Helm"
+Step "7/10" "Redis через Helm"
 $redisStatusOutput = Invoke-HelmWithRetry `
     -Operation "Проверка Helm-релиза redis" `
     -Arguments @("list", "--filter", "^redis$", "--short")
@@ -644,7 +815,7 @@ try {
 }
 
 # ---------------------------------------------------------------
-Step "7/9" "Применение манифестов приложения (Deployment, HPA, Ingress)"
+Step "8/10" "Применение манифестов приложения (Deployment, HPA, Ingress)"
 kubectl apply -f deploy/k8s/go-service.yaml -f deploy/k8s/hpa.yaml -f deploy/k8s/ingress.yaml
 Assert-NativeCommandSuccess "Применение манифестов приложения"
 kubectl rollout restart deployment/go-service
@@ -658,7 +829,7 @@ try {
 }
 
 # ---------------------------------------------------------------
-Step "8/9" "Мониторинг (kube-prometheus-stack)"
+Step "9/10" "Мониторинг (kube-prometheus-stack)"
 $monStatusOutput = Invoke-HelmWithRetry `
     -Operation "Проверка Helm-релиза monitoring" `
     -Arguments @("list", "--namespace", "monitoring", "--filter", "^monitoring$", "--short")
@@ -684,6 +855,37 @@ if ($monStatus) {
     }
 }
 Wait-ForKubernetesApi
+try {
+    $monitoringNamespace = kubectl create namespace monitoring --dry-run=client -o yaml
+    Assert-NativeCommandSuccess "Подготовка namespace monitoring"
+    $monitoringNamespace | kubectl apply -f -
+    Assert-NativeCommandSuccess "Создание namespace monitoring"
+
+    $grafanaPasswordPath = Join-Path $script:LogDirectory "grafana-admin-password.txt"
+    if (-not (Test-Path -LiteralPath $grafanaPasswordPath)) {
+        $script:GrafanaAdminPassword = [Guid]::NewGuid().ToString("N") + [Guid]::NewGuid().ToString("N")
+        [System.IO.File]::WriteAllText($grafanaPasswordPath, $script:GrafanaAdminPassword)
+    } else {
+        $script:GrafanaAdminPassword = [System.IO.File]::ReadAllText($grafanaPasswordPath).Trim()
+        if ($script:GrafanaAdminPassword.Length -lt 32) {
+            throw "Файл пароля Grafana должен содержать не менее 32 символов: $grafanaPasswordPath"
+        }
+    }
+
+    $grafanaSecret = kubectl create secret generic monitoring-grafana-admin `
+        --namespace monitoring `
+        --from-literal=admin-user=admin `
+        --from-file="admin-password=$grafanaPasswordPath" `
+        --dry-run=client -o yaml
+    Assert-NativeCommandSuccess "Подготовка секрета Grafana"
+    $grafanaSecret | kubectl apply -f -
+    Assert-NativeCommandSuccess "Создание секрета Grafana"
+    Write-Host "Grafana credentials stored locally at $grafanaPasswordPath (ignored by Git)."
+} catch {
+    Show-ClusterDiagnostics
+    throw
+}
+
 try {
     helm upgrade --install monitoring prometheus-community/kube-prometheus-stack `
       --namespace monitoring --create-namespace `
@@ -714,7 +916,7 @@ try {
 }
 
 # ---------------------------------------------------------------
-Step "9/9" "Открытие окон и проверка сервисов"
+Step "10/10" "Открытие окон и проверка сервисов"
 try {
     Wait-ForServiceEndpoints "default" "go-service"
     Wait-ForServiceEndpoints "ingress-nginx" "ingress-nginx-controller"
@@ -725,19 +927,14 @@ try {
     throw
 }
 
-$tunnelProcesses = Get-CimInstance Win32_Process -Filter "Name = 'minikube.exe'" |
-    Where-Object { $_.CommandLine -match '(^|\s)tunnel(\s|$)' -and $_.CommandLine -match [regex]::Escape($MINIKUBE_PROFILE) }
-if ($tunnelProcesses) {
-    Write-Host "Minikube tunnel уже запущен"
-} else {
-    Open-TerminalWindow "Minikube tunnel" "minikube tunnel -p $MINIKUBE_PROFILE" -RunAsAdmin
-}
-$ingressAddress = Wait-ForIngressAddress
+Write-Host "Ingress проверяется через локальный port-forward с Host highload.local; Minikube tunnel не запускается."
+kubectl get ingress go-service -o wide
+Assert-NativeCommandSuccess "Получение состояния Ingress"
 
-Start-PortForwardWindow "API port-forward" "kubectl port-forward svc/go-service 18080:8080" 18080
-Start-PortForwardWindow "Ingress port-forward" "kubectl port-forward -n ingress-nginx svc/ingress-nginx-controller 18081:80" 18081
-Start-PortForwardWindow "Prometheus port-forward" "kubectl port-forward -n monitoring svc/monitoring-kube-prometheus-prometheus 9090:9090" 9090
-Start-PortForwardWindow "Grafana port-forward" "kubectl port-forward -n monitoring svc/monitoring-grafana 3000:80" 3000
+Start-PortForwardProcess "API port-forward" @("port-forward", "svc/go-service", "18080:8080") 18080
+Start-PortForwardProcess "Ingress port-forward" @("port-forward", "-n", "ingress-nginx", "svc/ingress-nginx-controller", "18081:80") 18081
+Start-PortForwardProcess "Prometheus port-forward" @("port-forward", "-n", "monitoring", "svc/monitoring-kube-prometheus-prometheus", "9090:9090") 9090
+Start-PortForwardProcess "Grafana port-forward" @("port-forward", "-n", "monitoring", "svc/monitoring-grafana", "3000:80") 3000
 
 Write-Host ""
 Write-Host "Проверка API liveness/readiness..."
@@ -762,8 +959,6 @@ Write-Host ""
 Write-Host "Проверка маршрута Ingress..."
 try {
     Wait-ForHttpEndpoint "http://127.0.0.1:18081/healthz" 60 "highload.local"
-    Write-Host "Ingress status address: $ingressAddress"
-    Wait-ForHttpEndpoint "http://$ingressAddress/healthz" 60 "highload.local"
 } catch {
     Show-ClusterDiagnostics
     throw
@@ -781,7 +976,9 @@ try {
 
 Write-Host ""
 Write-Host "Проверка Grafana dashboard..."
-$basicAuth = [Convert]::ToBase64String([Text.Encoding]::ASCII.GetBytes("admin:admin"))
+$basicAuth = [Convert]::ToBase64String(
+    [Text.Encoding]::ASCII.GetBytes("admin:$script:GrafanaAdminPassword")
+)
 $grafanaHeaders = @{ Authorization = "Basic $basicAuth" }
 try {
     $grafanaDatasources = Invoke-RestMethod `
@@ -1150,7 +1347,7 @@ Write-Host "API:     http://127.0.0.1:18080"
 Write-Host "Ingress: http://127.0.0.1:18081 (Host: highload.local)"
 Write-Host "Prometheus: http://127.0.0.1:9090"
 Write-Host "Grafana:    http://127.0.0.1:3000"
-Write-Host "Оставь открытыми окна tunnel и port-forward, пока используешь сервисы."
+Write-Host "Port-forward процессы работают в фоне; их PID сохранены в logs/deploy-k8s-port-forwards.json."
 if (-not $RunLoadTest) {
     Write-Host "Для отдельного пятиминутного Locust-теста запусти скрипт с параметром -RunLoadTest."
 }

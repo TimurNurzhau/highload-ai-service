@@ -9,8 +9,10 @@ WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download
 
-# потом весь код
-COPY . .
+# Application source only: documentation and automation changes should keep
+# this expensive compile layer cached.
+COPY cmd/ ./cmd/
+COPY internal/ ./internal/
 
 # статический бинарник, без cgo, со stripped-символами
 RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \

@@ -18,8 +18,12 @@ if (-not $NoTranscript) {
 trap {
     if ($script:TranscriptStarted) {
         Write-Host "Validation failed: $($_.Exception.Message)" -ForegroundColor Red
-        Stop-Transcript | Out-Null
-        $script:TranscriptStarted = $false
+        if ($script:TranscriptStarted) {
+            if ($script:TranscriptStarted) {
+                Stop-Transcript | Out-Null
+                $script:TranscriptStarted = $false
+            }
+        }
     }
     throw
 }

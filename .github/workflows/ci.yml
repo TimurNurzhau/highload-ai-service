@@ -71,6 +71,8 @@ jobs:
 
       - name: Validate Docker Compose configuration
         run: docker compose config --quiet
+        env:
+          GRAFANA_ADMIN_PASSWORD: compose-validation-only
 
       - name: Build service image and check size
         run: docker build --pull -t highload-ai-service:ci .

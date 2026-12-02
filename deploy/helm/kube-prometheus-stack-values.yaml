@@ -9,7 +9,10 @@ alertmanager:
 
 grafana:
   adminUser: admin
-  adminPassword: admin
+  admin:
+    existingSecret: monitoring-grafana-admin
+    userKey: admin-user
+    passwordKey: admin-password
   persistence:
     enabled: false
   resources:
@@ -29,6 +32,9 @@ grafana:
       labelValue: "1"
       searchNamespace: ALL
 
+kubeStateMetrics:
+  enabled: false
+
 kube-state-metrics:
   resources:
     requests:
@@ -36,6 +42,9 @@ kube-state-metrics:
       memory: 64Mi
     limits:
       memory: 128Mi
+
+nodeExporter:
+  enabled: false
 
 prometheus:
   prometheusSpec:
