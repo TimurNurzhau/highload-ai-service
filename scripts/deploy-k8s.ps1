@@ -710,38 +710,53 @@ if ($Reset) {
 }
 
 # ---------------------------------------------------------------
+# ---------------------------------------------------------------
 Step "3/10" "Запуск целевого профиля Minikube"
 $profiles = minikube profile list -o json | ConvertFrom-Json
 Assert-NativeCommandSuccess "Получение списка профилей Minikube"
 $targetProfile = $profiles.valid |
     Where-Object { $_.Name -eq $MINIKUBE_PROFILE } |
     Select-Object -First 1
+
+$expectedCpus = 8
+$expectedMemMb = 5120
 $profileResourcesMismatchWarned = $false
-if (-not $Reset -and $targetProfile -and $targetProfile.Status -eq "Running") {
-    $memMatch = $targetProfile.Memory -match "^(5120|5g|5G)"
-    $cpuMatch = [int]$targetProfile.CPUs -eq 8
-    if (-not $memMatch -or -not $cpuMatch) {
-        Write-Warning "Профиль $MINIKUBE_PROFILE создан с другими ресурсами ($($targetProfile.Memory), $($targetProfile.CPUs) CPU)."
-        Write-Warning "Для применения --cpus=8 --memory=5g запусти: .\scripts\deploy-k8s.ps1 -Reset"
-        Write-Warning "Или продолжи с текущими ресурсами (p95 может быть выше)."
+
+if (-not $Reset -and $targetProfile -and $targetProfile.Status -eq "OK") {
+    $actualCpus = $null
+    $actualMemMb = $null
+    if ($targetProfile.Config) {
+        $actualCpus = $targetProfile.Config.CPUs
+        $actualMemMb = $targetProfile.Config.Memory
+    }
+    if ($null -eq $actualCpus -or $null -eq $actualMemMb) {
+        Write-Warning "Не удалось прочитать ресурсы профиля $MINIKUBE_PROFILE из Config; пропускаю проверку."
+    } elseif ([int]$actualCpus -ne $expectedCpus -or [int]$actualMemMb -ne $expectedMemMb) {
+        Write-Warning "Профиль ${MINIKUBE_PROFILE}: реально $actualCpus CPU, $actualMemMb MB RAM (ожидалось $expectedCpus CPU, $expectedMemMb MB)."
+        Write-Warning "Для применения --cpus=$expectedCpus --memory=$([int]($expectedMemMb/1024))g запусти: .\scripts\deploy-k8s.ps1 -Reset"
         $profileResourcesMismatchWarned = $true
+    } else {
+        Write-Host "Профиль ${MINIKUBE_PROFILE}: $actualCpus CPU, $actualMemMb MB RAM — совпадает с ожидаемым." -ForegroundColor Green
     }
 }
-if ($targetProfile -and $targetProfile.Status -eq "Running") {
+
+if ($targetProfile -and $targetProfile.Status -eq "OK") {
     Write-Host "Профиль $MINIKUBE_PROFILE уже запущен — перезапуск пропущен"
     kubectl config use-context $MINIKUBE_PROFILE
     Assert-NativeCommandSuccess "Выбор kubectl-контекста Minikube"
 } else {
-    minikube start -p $MINIKUBE_PROFILE --driver=docker --cpus=8 --memory=5g
+    minikube start -p $MINIKUBE_PROFILE --driver=docker --cpus=$expectedCpus --memory=$([int]($expectedMemMb/1024))g
     Assert-NativeCommandSuccess "Запуск Minikube"
 }
+
 # docker update на работающем Minikube-контейнере не меняет лимиты, которые
 # видит kubelet, поэтому убран. Ресурсы применяются только при создании профиля.
 $profileInfo = minikube profile list -o json | ConvertFrom-Json
 Assert-NativeCommandSuccess "Проверка ресурсов профиля Minikube"
 $target = $profileInfo.valid | Where-Object { $_.Name -eq $MINIKUBE_PROFILE } | Select-Object -First 1
-if ($target -and ($target.Memory -ne "5120MB" -or [int]$target.CPUs -ne 8) -and -not $profileResourcesMismatchWarned) {
-    Write-Warning "Профиль $MINIKUBE_PROFILE создан с Memory=$($target.Memory), CPUs=$($target.CPUs). Для соответствия скрипту запусти -Reset."
+if ($target -and $target.Config -and (-not $profileResourcesMismatchWarned) -and
+    ([int]$target.Config.CPUs -ne $expectedCpus -or [int]$target.Config.Memory -ne $expectedMemMb)) {
+    Write-Warning "Профиль ${MINIKUBE_PROFILE}: $($target.Config.CPUs) CPU, $($target.Config.Memory) MB RAM. Для соответствия скрипту запусти -Reset."
 }
 Wait-ForKubernetesApi
 
@@ -816,7 +831,7 @@ Wait-ForKubernetesApi
 
 # ---------------------------------------------------------------
 Step "6/10" "Helm-репозитории"
-helm repo add prometheus-community https://prometheus-community.github.io/helm-charts --force-update
+# helm repo add prometheus-community https://prometheus-community.github.io/helm-charts --force-update
 Assert-NativeCommandSuccess "Добавление Helm-репозитория prometheus-community"
 $repos = helm repo list -o json | ConvertFrom-Json
 Assert-NativeCommandSuccess "Получение списка Helm-репозиториев"
@@ -824,7 +839,7 @@ if ($repos | Where-Object { $_.name -eq "grafana" }) {
     helm repo remove grafana
     Assert-NativeCommandSuccess "Удаление Helm-репозитория grafana"
 }
-helm repo update
+# helm repo update prometheus-community
 Assert-NativeCommandSuccess "Обновление Helm-репозиториев"
 
 # ---------------------------------------------------------------
@@ -982,7 +997,7 @@ try {
 }
 
 try {
-    helm upgrade --install monitoring prometheus-community/kube-prometheus-stack `
+    helm upgrade --install monitoring oci://ghcr.io/prometheus-community/charts/kube-prometheus-stack `
       --namespace monitoring --create-namespace `
       -f deploy/helm/kube-prometheus-stack-values.yaml `
       --wait --timeout 15m
