@@ -1,13 +1,13 @@
 from datetime import datetime, timezone
 from random import randint
 
-from locust import HttpUser, constant_pacing, task
+from locust import FastHttpUser, constant_pacing, task
 
 INGRESS_HOST = "highload.local"
 
 
-class MetricsUser(HttpUser):
-    wait_time = constant_pacing(0.1)
+class MetricsUser(FastHttpUser):
+    wait_time = constant_pacing(0.02)
 
     def on_start(self):
         self.sequence = randint(0, 19)
