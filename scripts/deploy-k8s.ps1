@@ -1,4 +1,4 @@
-# scripts/deploy-k8s.ps1
+﻿# scripts/deploy-k8s.ps1
 # Полное развёртывание highload-ai-service в Minikube с нуля.
 # Использование:
 #   .\scripts\deploy-k8s.ps1            # обычный запуск (сохраняет существующий кластер)
@@ -810,7 +810,7 @@ try {
 
 # ---------------------------------------------------------------
 Step "5/10" "Загрузка образа go-service:1.0 в Minikube"
-minikube image load go-service:1.0 -p $MINIKUBE_PROFILE
+minikube image build -t go-service:1.0 -p $MINIKUBE_PROFILE .
 Assert-NativeCommandSuccess "Загрузка образа go-service:1.0 в Minikube"
 Wait-ForKubernetesApi
 
