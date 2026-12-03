@@ -1413,7 +1413,7 @@ if ($RunLoadTest) {
         $loadTestFailures += "p95 latency не ниже $p95Threshold ms"
     }
     $failureRate = if ($requestCount -gt 0) { $failureCount / $requestCount } else { 0 }
-    if ($failureRate -gt 0.005) {
+    if ($failureRate -gt 0.001) {
         $loadTestFailures += "failure rate > 0.1%"
     }
     if ($maxReadyReplicasObserved -le 2) {
